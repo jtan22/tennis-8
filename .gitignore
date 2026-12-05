@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Model weights (downloaded; upstream has no licence) and pipeline outputs
+models/
+runs/
+*.pt
+
+# macOS
+.DS_Store
