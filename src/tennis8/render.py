@@ -249,8 +249,8 @@ def frame_data_iter(
         recent = [e for e in events if f - EVENT_HOLD_S * fps <= e.frame <= f]
         yield FrameData(
             frame=f,
-            camera=s.camera if s else None,
-            keypoints=s.keypoints if s else None,
+            camera=s.camera_at(f) if s else None,
+            keypoints=s.keypoints_at(f) if s else None,
             players=players_by_frame.get(f, empty),
             ball=ball.iloc[f] if f < len(ball) else None,
             trail=uv[lo : f + 1],

@@ -30,7 +30,7 @@ from itertools import pairwise
 import numpy as np
 import pandas as pd
 
-from .camera import Camera
+from .camera import Camera, CameraTrack
 from .court import DOUBLES_HALF_WIDTH, HALF_LENGTH, NET_CENTRE_HEIGHT, NET_POST_HEIGHT, NET_POST_X
 
 G = 9.81
@@ -40,6 +40,8 @@ INLIER_PX = 25.0  # residual cap: detections further than this from an arc count
 SEGMENT_PENALTY = 2 * INLIER_PX**2
 MIN_OBS = 6
 MIN_LEN, MAX_LEN = 6, 100
+GROUND_LEAD_FRAMES = 0.5  # fallback arcs touch the ground this long before their first observation
+GROUND_RETRY_PENALTY = SEGMENT_PENALTY
 
 
 @dataclass
@@ -133,8 +135,15 @@ def choose_observations(cands: pd.DataFrame, n_frames: int) -> np.ndarray:
 # --- arc fitting ---------------------------------------------------------------------------
 
 
-def fit_arc(frames: np.ndarray, uv: np.ndarray, P: np.ndarray, fps: float, t0: int) -> np.ndarray | None:
-    """Arc parameters p0(3), v(3), a(3) for observations uv (N, 2) at the given frames."""
+def fit_arc(
+    frames: np.ndarray, uv: np.ndarray, P: np.ndarray, fps: float, t0: int, ground_at: float | None = None
+) -> np.ndarray | None:
+    """Arc parameters p0(3), v(3), a(3) for observations uv (N, 2) at the given frames.
+
+    P is one projection matrix (3, 4) or one per observation (N, 3, 4). With ground_at (seconds from
+    t0), the arc is constrained to touch the ground then (z = 0).
+    """
+    P = np.broadcast_to(P, (len(frames), 3, 4))
     t = (frames - t0) / fps
     t_mid = (t[0] + t[-1]) / 2
     accel = np.array([0.0, 0.0, -G])
@@ -143,16 +152,25 @@ def fit_arc(frames: np.ndarray, uv: np.ndarray, P: np.ndarray, fps: float, t0: i
         offset = 0.5 * np.outer(t**2, accel)  # known part of the position
         rows, rhs = [], []
         for axis in (0, 1):
-            a = uv[:, axis : axis + 1] * P[2, :3] - P[axis, :3]  # (N, 3)
+            a = uv[:, axis : axis + 1] * P[:, 2, :3] - P[:, axis, :3]  # (N, 3)
             rows.append(np.hstack([a, a * t[:, None]]))
-            rhs.append(-(uv[:, axis] * P[2, 3] - P[axis, 3]) - (a * offset).sum(axis=1))
+            rhs.append(-(uv[:, axis] * P[:, 2, 3] - P[:, axis, 3]) - (a * offset).sum(axis=1))
         A, b = np.vstack(rows), np.concatenate(rhs)
+        if ground_at is not None:
+            # Substitute p0z = -vz * tg - az * tg^2 / 2, which drops p0z from the unknowns.
+            tg = ground_at
+            b = b + A[:, 2] * 0.5 * accel[2] * tg**2
+            A = A.copy()
+            A[:, 5] -= tg * A[:, 2]
+            A = np.delete(A, 2, axis=1)
         weights = np.ones(len(b))
         for _ in range(2):
             # Algebraic error scales with depth; reweighting by 1/depth approximates pixel error.
             sol, *_ = np.linalg.lstsq(A * weights[:, None], b * weights, rcond=None)
+            if ground_at is not None:
+                sol = np.insert(sol, 2, -sol[4] * ground_at - 0.5 * accel[2] * ground_at**2)
             params = np.r_[sol, accel]
-            depth = _positions(params, t) @ P[2, :3] + P[2, 3]
+            depth = np.einsum("nj,nj->n", _positions(params, t), P[:, 2, :3]) + P[:, 2, 3]
             if (depth <= 0).any():
                 return None
             weights = np.tile(1.0 / depth, 2)
@@ -174,27 +192,40 @@ def _plausible(params: np.ndarray, t: np.ndarray) -> bool:
     return float(np.linalg.norm(params[3:6])) < 75
 
 
-def _segment_cost(frames: np.ndarray, uv: np.ndarray, cam: Camera, fps: float) -> tuple[float, np.ndarray | None]:
+def _segment_cost(frames: np.ndarray, uv: np.ndarray, cam: CameraTrack, fps: float) -> tuple[float, np.ndarray | None]:
+    cost, params = _segment_cost_fit(frames, uv, cam, fps, None)
+    if params is None:
+        # A short arc heading at the camera has almost no depth signal, and the free fit can put it
+        # behind the camera. Try it as an arc that starts with a bounce, which pins depth. Only arcs the
+        # free fit rejects get this, at a price, so arcs that fit freely keep their segmentation.
+        cost, params = _segment_cost_fit(frames, uv, cam, fps, -GROUND_LEAD_FRAMES / fps)
+        cost += GROUND_RETRY_PENALTY
+    return cost, params
+
+
+def _segment_cost_fit(
+    frames: np.ndarray, uv: np.ndarray, cam: CameraTrack, fps: float, ground_at: float | None
+) -> tuple[float, np.ndarray | None]:
     t0 = int(frames[0])
     keep = np.ones(len(frames), bool)
     params = np.zeros(9)
     for _ in range(2):
         if keep.sum() < MIN_OBS:
             return np.inf, None
-        fitted = fit_arc(frames[keep], uv[keep], cam.P, fps, t0)
+        fitted = fit_arc(frames[keep], uv[keep], cam.P(frames[keep]), fps, t0, ground_at)
         if fitted is None or not _plausible(fitted, (frames - t0) / fps):
             return np.inf, None
         params = fitted
-        res = np.linalg.norm(cam.project(_positions(params, (frames - t0) / fps)) - uv, axis=1)
+        res = np.linalg.norm(cam.project(_positions(params, (frames - t0) / fps), frames) - uv, axis=1)
         new_keep = res < INLIER_PX
         if (new_keep == keep).all():
             break
         keep = new_keep
-    res = np.linalg.norm(cam.project(_positions(params, (frames - t0) / fps)) - uv, axis=1)
+    res = np.linalg.norm(cam.project(_positions(params, (frames - t0) / fps), frames) - uv, axis=1)
     return float(np.minimum(res, INLIER_PX) ** 2 @ np.ones(len(res))), params
 
 
-def segment_rally(obs: np.ndarray, cam: Camera, fps: float, offset: int = 0) -> list[Segment]:
+def segment_rally(obs: np.ndarray, cam: CameraTrack, fps: float, offset: int = 0) -> list[Segment]:
     """Optimal split of one camera shot's observations into free-flight arcs."""
     n = len(obs)
     seen = ~np.isnan(obs[:, 0])
@@ -213,7 +244,7 @@ def segment_rally(obs: np.ndarray, cam: Camera, fps: float, offset: int = 0) -> 
             idx = np.nonzero(seen[s:k])[0] + s
             if len(idx) < MIN_OBS or len(idx) < 0.5 * length:
                 continue
-            cost, params = _segment_cost(idx.astype(float), obs[idx], cam, fps)
+            cost, params = _segment_cost((idx + offset).astype(float), obs[idx], cam, fps)
             total = best[s] + SEGMENT_PENALTY + cost
             if total < best[k]:
                 best[k] = total
@@ -316,7 +347,7 @@ def _reach_score(point: np.ndarray, box: pd.Series) -> float | None:
 
 
 def split_at_hits(
-    segments: list[Segment], obs: np.ndarray, cam: Camera, fps: float, players: pd.DataFrame | None
+    segments: list[Segment], obs: np.ndarray, cam: CameraTrack, fps: float, players: pd.DataFrame | None
 ) -> list[Segment]:
     """Split arcs at a hit the segmentation merged away.
 
@@ -363,7 +394,7 @@ def _screen_dy_before(end: int, obs: np.ndarray, n: int = 5) -> float:
 
 
 def label_breaks(
-    segments: list[Segment], obs: np.ndarray, cam: Camera, players: pd.DataFrame | None
+    segments: list[Segment], obs: np.ndarray, cam: CameraTrack, players: pd.DataFrame | None
 ) -> list[str]:
     """Most likely event at each break between consecutive arcs (Viterbi over the rally grammar)."""
     n = len(segments) - 1
@@ -382,7 +413,7 @@ def label_breaks(
             score = _reach_score(point, boxes[side]) if side in boxes and away else None
             if score is not None:
                 emit[k, STATES.index(state)] = score
-        g = cam.image_to_ground(point[None])[0]
+        g = cam.at(frame).image_to_ground(point[None])[0]
         # A bounce turns the ball upwards, so its on-screen vertical speed drops sharply. A split in the
         # middle of a flight (the first-pass arc cannot follow drag over a long flight) shows no drop:
         # gravity keeps pulling the ball down the screen.
@@ -483,6 +514,15 @@ REACH_W = 100.0  # px of residual per metre beyond that
 HIT_Z = (0.1, 3.3)  # plausible contact heights (serve at the top)
 MAX_SPEED = 75.0
 VCONT_W = 10.0  # px of residual per m/s of velocity jump at a break that is not an event
+# What a bounce does to the velocity: horizontal speed kept at this ratio, same direction (friction and
+# court pace), and vertical speed reversed at this ratio (restitution). The term only acts outside these
+# ranges. It is what holds up an arc after a bounce that has no anchor at its far end: the image alone
+# lets that arc come out too slow and too flat, so in practice it sits on the lower bounds, and those
+# matter. 0.6 suits hard and grass courts; a slow clay court can keep less horizontal speed.
+BOUNCE_VH = (0.6, 0.9)
+BOUNCE_VZ = (0.6, 0.9)
+BOUNCE_SIDE = 0.15  # sideways speed a bounce may add, as a fraction of the incoming horizontal speed
+BVEL_W = 10.0  # px of residual per m/s outside those ranges
 ORDER_W = 100.0  # px per frame two event times cross
 NET_REFIT_NFEV = 100  # the refit for net clearance starts close to its answer
 NET_W = 200.0  # px per metre the ball's centre is below the top of the net plus its radius
@@ -503,6 +543,26 @@ def _net_crossing(X: np.ndarray) -> np.ndarray | None:
     return a + (b - a) * a[1] / (a[1] - b[1])
 
 
+def _hinge(x: float, lo: float, hi: float) -> float:
+    return max(0.0, lo - x) + max(0.0, x - hi)
+
+
+def _bounce_velocity_excess(v_in: np.ndarray, v_out: np.ndarray) -> np.ndarray:
+    """How far (m/s) the velocity after a bounce is outside what a bounce does to v_in."""
+    h_in = float(np.hypot(v_in[0], v_in[1]))
+    if h_in < 1e-6:
+        return np.zeros(3)
+    u = v_in[:2] / h_in
+    along = float(v_out[:2] @ u)
+    side = float(u[0] * v_out[1] - u[1] * v_out[0])
+    vz_in = max(-float(v_in[2]), 0.0)  # downward speed at impact
+    return np.array([
+        _hinge(along, BOUNCE_VH[0] * h_in, BOUNCE_VH[1] * h_in),
+        max(0.0, abs(side) - BOUNCE_SIDE * h_in),
+        _hinge(float(v_out[2]), BOUNCE_VZ[0] * vz_in, BOUNCE_VZ[1] * vz_in),
+    ])
+
+
 def _hitter_ground(players: pd.DataFrame | None, frame: int, side: str) -> np.ndarray | None:
     if players is None:
         return None
@@ -516,7 +576,7 @@ def refine_chain(
     segments: list[Segment],
     labels: list[str],
     obs: np.ndarray,
-    cam: Camera,
+    cam: CameraTrack,
     fps: float,
     players: pd.DataFrame | None,
 ) -> tuple[list[Flight], list[Event]]:
@@ -570,6 +630,7 @@ def refine_chain(
             blocks.append(("vcont", k, 3))  # no event: the same flight goes on, velocity included
         if labels[k] in (BF, BN):
             blocks.append(("bounce", k, 1))
+            blocks.append(("bvel", k, 3))
         elif labels[k] in (HN, HF):
             blocks.append(("reach", k, 2) if hitters[k][1] is not None else ("hitz", k, 1))
         if segments[k + 1].bridge and k + 1 < nb:
@@ -592,7 +653,7 @@ def refine_chain(
         out = []
         for kind, k, _ in blocks:
             if kind == "obs":
-                out.append((cam.project(states[k]["obs"]) - obs[obs_frames[k]]).ravel())
+                out.append((cam.project(states[k]["obs"], obs_frames[k]) - obs[obs_frames[k]]).ravel())
             elif kind == "ground":
                 out.append(GROUND_W * np.minimum(states[k]["obs"][:, 2], 0.0))
             elif kind == "cont":
@@ -601,6 +662,8 @@ def refine_chain(
                 out.append(VCONT_W * (states[k]["end_v"] - flights[k + 1].v0))
             elif kind == "bounce":
                 out.append(np.array([BOUNCE_W * flights[k + 1].p0[2]]))
+            elif kind == "bvel":
+                out.append(BVEL_W * _bounce_velocity_excess(states[k]["end_v"], flights[k + 1].v0))
             elif kind == "reach":
                 p = flights[k + 1].p0
                 foot = hitters[k][1]
@@ -632,7 +695,7 @@ def refine_chain(
             if kind in ("bounce", "reach", "hitz"):
                 cols = list(range(6 * (k + 1), 6 * (k + 1) + 3))
             tk = [6 * m + k - 1] if kind in ("obs", "ground") and k > 0 else []
-            if kind in ("cont", "vcont"):
+            if kind in ("cont", "vcont", "bvel"):
                 tk = [6 * m + k] + ([6 * m + k - 1] if k > 0 else [])
             if kind == "order":
                 cols, tk = [], [6 * m + k, 6 * m + k + 1]
@@ -724,9 +787,11 @@ def _drop_gap_outliers(segments: list[Segment], obs: np.ndarray) -> np.ndarray:
 
 
 def reconstruct(
-    obs: np.ndarray, cam: Camera, fps: float, players: pd.DataFrame | None = None, offset: int = 0
+    obs: np.ndarray, cam: Camera | CameraTrack, fps: float, players: pd.DataFrame | None = None, offset: int = 0
 ) -> tuple[list[Flight], list[Event]]:
     """Full 3D reconstruction of one camera shot. obs is indexed from `offset`."""
+    if isinstance(cam, Camera):
+        cam = CameraTrack.static(cam, offset, len(obs))
     segments = segment_rally(obs, cam, fps, offset)
     padded = np.full((offset + len(obs), 2), np.nan)
     padded[offset:] = obs
@@ -753,10 +818,11 @@ def ball_per_frame(flights: list[Flight], obs: np.ndarray, cameras: list[Camera 
         if len(frames) == 0:
             continue
         X, V = fl.state(frames)
-        cam = cameras[frames[0]]
-        assert cam is not None
         out.loc[frames, ["X", "Y", "Z"]] = X
-        out.loc[frames, ["u", "v"]] = cam.project(X)
+        for j, f in enumerate(frames):
+            cam = cameras[f]
+            if cam is not None:
+                out.loc[f, ["u", "v"]] = cam.project(X[j])[0]
         out.loc[frames, "speed_kmh"] = np.linalg.norm(V, axis=1) * 3.6
         out.loc[frames, "flight"] = i
     return out

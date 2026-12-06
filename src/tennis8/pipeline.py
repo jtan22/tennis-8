@@ -54,6 +54,16 @@ class Run:
             out.write_text(json.dumps([s.to_dict() for s in scenes], indent=1))
             for s in scenes:
                 cam = f"rms {s.camera.rms_px:.1f}px" if s.camera else "no court view"
+                if s.track is not None:
+                    t = s.track
+                    # How far the view turns within the shot: angle of each frame's axis from the median one.
+                    axes = t.R[:, 2]
+                    mid = np.median(axes, axis=0)
+                    turn = np.degrees(np.arccos(np.clip(axes @ (mid / np.linalg.norm(mid)), -1, 1))).max()
+                    fitted = ~np.isnan(t.rms_px)
+                    cam += (f"; per frame: fitted {fitted.sum()}/{len(t)}, median rms "
+                            f"{np.nanmedian(t.rms_px) if fitted.any() else float('nan'):.1f}px, "
+                            f"pan up to {turn:.1f} deg, f {t.f.min():.0f}-{t.f.max():.0f}")
                 log.info("  shot %d-%d: %s", s.start, s.end - 1, cam)
             done()
         return [Scene.from_dict(d) for d in json.loads(out.read_text())]
@@ -89,9 +99,9 @@ class Run:
             obs = choose_observations(candidates, n)
             flights, events = [], []
             for s in scenes:
-                if s.camera is None:
+                if s.track is None:
                     continue
-                f, e = reconstruct(obs[s.start : s.end], s.camera, self.info.fps, players, offset=s.start)
+                f, e = reconstruct(obs[s.start : s.end], s.track, self.info.fps, players, offset=s.start)
                 flights += f
                 events += e
             ball_per_frame(flights, obs, camera_per_frame(scenes)).to_parquet(ball_path)

@@ -23,7 +23,7 @@ uv run pytest tests/test_trajectory.py -k hit  # single test
 uv run ruff check src tests && uv run pyright  # lint + types (both clean; keep them clean)
 ```
 
-On sample001, a full run takes about 5 minutes. Most of it is YOLO26x at about 0.27 s/frame and TrackNet ball detection at about 0.13 s/frame. Iterate on the trajectory and render stages with `--from`, which reuse the cached Parquet/JSON files in `runs/<video>/`.
+On sample001, a full run takes about 5 minutes. Most of it is YOLO26x at about 0.27 s/frame, TrackNet ball detection at about 0.13 s/frame and the court model on every frame at about 0.11 s/frame. Iterate on the trajectory and render stages with `--from`, which reuse the cached Parquet/JSON files in `runs/<video>/`.
 
 ## Architecture
 
@@ -31,7 +31,7 @@ The stages in `pipeline.py` run in order and each caches its output in `runs/<vi
 
 | Stage | Output file | Code |
 |---|---|---|
-| court | `court.json` | `video.find_scene_cuts`, `detect_court.detect_court` |
+| court | `court.json` (per-frame key points and cameras) | `video.find_scene_cuts`, `detect_court.detect_court`, `camera.fit_track` |
 | people | `people.parquet`, `players.parquet` | `detect_players` |
 | ball | `ball_candidates.parquet` | `detect_ball` |
 | trajectory | `ball.parquet`, `events.json` | `trajectory.reconstruct` |
@@ -40,7 +40,9 @@ The stages in `pipeline.py` run in order and each caches its output in `runs/<vi
 Non-obvious things that span files:
 
 - **World frame** (`court.py`): metres, right-handed. The origin is the net centre on the ground; x points right as seen from the near baseline, y points towards the *far* baseline, z points up. Making y point towards the camera made the frame left-handed, and the camera fit then put the camera underground.
-- **Camera** (`camera.py`): assumes square pixels, no skew, no lens distortion, and the principal point at the image centre. It fits focal length and pose to the 14 key points. One fit per camera shot, so the camera must not move within a shot. The projected net (`court.NET_3D`) is the visual check: it is not used in the fit.
+- **Camera** (`camera.py`): assumes square pixels, no skew, no lens distortion, and the principal point at the image centre. It fits focal length and pose to the 14 key points. The projected net (`court.NET_3D`) is the visual check: it is not used in the fit.
+  - Per shot, `calibrate` on the median key points only decides whether the shot is a court view.
+  - The main broadcast camera zooms (and could pan) within a point, so downstream code uses a `CameraTrack`: one camera position for the shot, with rotation and focal length fitted on every frame (`fit_track`), then smoothed by a local line fit. Use `Scene.camera_at(frame)`; trajectory code takes the track and projects each observation with its own frame's camera.
 - **Keypoint order** follows the pretrained court model (`court.KEYPOINTS`, with "far" at the top of the frame). `tracknet.py` must keep the upstream layer names, or the checkpoints won't load.
 - **TrackNet inputs:**
   - frames resized to 640x360, BGR, divided by 255

@@ -155,6 +155,8 @@ def test_split_without_bounce_is_not_an_event(broadcast_camera):
     assert all(e.kind == "bounce" and abs(e.frame - bounce) < 1.5 for e in events)
     for fl in flights:
         frames = np.arange(fl.first, min(fl.last, int(bounce)) + 1)
+        if len(frames) == 0:
+            continue  # after the bounce: not what this test is about
         assert np.abs(fl.position(frames)[:, 2] - X[frames, 2]).max() < 0.15
     for a, b in pairwise(flights):
         if b.t_start < bounce - 1.5:
@@ -185,3 +187,50 @@ def test_low_ball_clears_the_net(broadcast_camera):
     c = crossings[0]
     assert c[2] >= net_height(c[0]) + BALL_R - 0.01
     assert abs(c[2] - true_z) < 0.1
+
+
+def test_short_arc_towards_camera_after_bounce(broadcast_camera):
+    # Bounce near the near service line, then only 8 frames of the ball coming at the camera: the free
+    # arc fit puts those behind the camera, so without a fallback the bounce is lost.
+    X, bounce = simulate_shot((0.5, 11.0, 1.0), (0.0, -24.0, 3.0), 80)
+    assert bounce is not None
+    X = X[: int(np.ceil(bounce)) + 8]
+    obs = broadcast_camera.project(X) + np.random.default_rng(0).normal(0, 1.5, (len(X), 2))
+
+    flights, events = reconstruct(obs, broadcast_camera, FPS)
+    assert [e.kind for e in events] == ["bounce"]
+    assert abs(events[0].frame - bounce) < 1.0
+    # Nothing anchors the far end of the last arc; what a bounce does to the velocity holds it up.
+    last = flights[-1]
+    assert last.first <= int(np.ceil(bounce)) and last.last == len(X) - 1
+    frames = np.arange(last.first, last.last + 1)
+    assert np.abs(last.position(frames)[:, 2] - X[frames, 2]).max() < 0.3
+
+
+def test_bounce_under_a_panning_camera():
+    # The same flight as test_recovers_heights_and_bounce, filmed while the camera pans and zooms (as the
+    # main broadcast camera does to follow a wide ball). Each frame has its own camera.
+    from conftest import look_at_camera
+
+    from tennis8.camera import CameraTrack
+
+    n = 36
+    cams = [look_at_camera((0.3, -32.0, 8.0), (-4.0 * i / (n - 1), -3.0 * i / (n - 1), 0.0), f=2800 + 150 * i / (n - 1))
+            for i in range(n)]
+    track = CameraTrack(0, cams[0].centre, np.stack([c.R for c in cams]), np.array([c.K[0, 0] for c in cams]),
+                        1920, 1080, np.zeros(n))
+    X, bounce = simulate_shot((1.0, 11.0, 1.0), (-1.0, -22.0, 3.0), n)
+    assert bounce is not None
+    rng = np.random.default_rng(1)
+    obs = np.array([c.project(x[None])[0] for c, x in zip(cams, X, strict=True)]) + rng.normal(0, 1.5, (n, 2))
+    obs[rng.choice(n, 7, replace=False)] = np.nan
+
+    flights, events = reconstruct(obs, track, FPS)
+    assert [e.kind for e in events] == ["bounce"]
+    assert abs(events[0].frame - bounce) < 1.0
+    assert np.linalg.norm(events[0].position[:2] - X[int(bounce), :2]) < 0.8
+    for fl in flights:
+        frames = np.arange(fl.first, fl.last + 1)
+        assert np.abs(fl.position(frames)[:, 2] - X[frames, 2]).max() < 0.3
+        # A single camera for the shot puts the ball up to about 3 m off on the ground here.
+        assert np.linalg.norm(fl.position(frames)[:, :2] - X[frames, :2], axis=1).max() < 1.5
