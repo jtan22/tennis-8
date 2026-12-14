@@ -96,7 +96,7 @@ class Run:
         if self._stale("trajectory", ball_path, events_path) or self.force & {"court", "people", "ball"}:
             done = self._timed("trajectory (3D fit)")
             n = scenes[-1].end
-            obs = choose_observations(candidates, n)
+            obs = choose_observations(candidates, n, [s.track for s in scenes if s.track is not None])
             flights, events = [], []
             for s in scenes:
                 if s.track is None:
@@ -106,13 +106,13 @@ class Run:
                 events += e
             ball_per_frame(flights, obs, camera_per_frame(scenes)).to_parquet(ball_path)
             events_path.write_text(json.dumps(
-                [{"frame": e.frame, "kind": e.kind, "player": e.player, "position": e.position.tolist()}
-                 for e in events], indent=1))
+                [{"frame": e.frame, "kind": e.kind, "player": e.player, "position": e.position.tolist(),
+                  "speed_kmh": e.speed_kmh} for e in events], indent=1))
             seen = int((~np.isnan(obs[:, 0])).sum())
             log.info("  ball seen in %d/%d frames; %d flights, %d bounces, %d hits", seen, n, len(flights),
                      sum(e.kind == "bounce" for e in events), sum(e.kind == "hit" for e in events))
             done()
-        events = [Event(d["frame"], d["kind"], np.array(d["position"]), d.get("player"))
+        events = [Event(d["frame"], d["kind"], np.array(d["position"]), d.get("player"), d.get("speed_kmh"))
                   for d in json.loads(events_path.read_text())]
         return pd.read_parquet(ball_path), events
 

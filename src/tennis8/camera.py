@@ -164,6 +164,21 @@ class CameraTrack:
         v = self.f[i] * cam[:, 1] / cam[:, 2] + self.height / 2
         return np.column_stack([u, v])
 
+    def to_reference(self, uv: np.ndarray, frames) -> np.ndarray:
+        """Image points (N, 2), each seen at the matching frame, -> where the shot's middle frame sees them.
+
+        The head is fixed, so this is exact at any depth: something still in the world stays put here
+        while the camera pans and zooms.
+        """
+        uv = np.atleast_2d(uv)
+        i = self._index(np.broadcast_to(np.asarray(frames, float), (len(uv),)))
+        ray = np.column_stack([(uv[:, 0] - self.width / 2) / self.f[i], (uv[:, 1] - self.height / 2) / self.f[i],
+                               np.ones(len(uv))])
+        ref = len(self) // 2
+        cam = np.einsum("nji,nj->ni", self.R[i], ray) @ self.R[ref].T
+        return np.column_stack([self.f[ref] * cam[:, 0] / cam[:, 2] + self.width / 2,
+                                self.f[ref] * cam[:, 1] / cam[:, 2] + self.height / 2])
+
     @classmethod
     def static(cls, cam: Camera, start: int, n: int) -> "CameraTrack":
         return cls(start, cam.centre, np.repeat(cam.R[None], n, axis=0), np.full(n, cam.K[0, 0]), cam.width,

@@ -48,6 +48,7 @@ class FrameData:
     trail: np.ndarray  # (N, 2) image points, oldest first
     trail_world: np.ndarray  # (N, 3)
     events: list[Event]  # recent events, for markers
+    shot_kmh: float | None  # speed off the racket of the shot in play
 
 
 class Renderer:
@@ -111,7 +112,8 @@ class Renderer:
                 shadow = d.camera.project(np.array([[b.X, b.Y, 0.0]]))[0]
                 cv2.line(img, (int(b.u), int(b.v)), _pt(shadow), BALL, 1, cv2.LINE_AA)
                 cv2.circle(img, _pt(shadow), int(4 * self.s), BALL, -1, cv2.LINE_AA)
-                text = f"{b.Z:.1f} m  {b.speed_kmh:.0f} km/h"
+                # The shot's speed off the racket: the fitted speed at any one frame is too loose to show.
+                text = f"{b.Z:.1f} m" + (f"  {d.shot_kmh:.0f} km/h" if d.shot_kmh is not None else "")
                 cv2.putText(img, text, (int(b.u + 16 * self.s), int(b.v - 12 * self.s)), FONT, 0.55 * self.s, BALL, 2,
                             cv2.LINE_AA)
         elif not np.isnan(b.obs_x):
@@ -243,10 +245,12 @@ def frame_data_iter(
     empty: pd.DataFrame = players.iloc[0:0]
     uv = ball[["u", "v"]].to_numpy()
     xyz = ball[["X", "Y", "Z"]].to_numpy()
+    hits = sorted((e for e in events if e.kind == "hit"), key=lambda e: e.frame)
     for f in range(n_frames):
         s = scenes[scene_of[f]] if scene_of[f] >= 0 else None
         lo = max(0, f - TRAIL + 1, s.start if s else 0)
         recent = [e for e in events if f - EVENT_HOLD_S * fps <= e.frame <= f]
+        last_hit = next((e for e in reversed(hits) if e.frame <= f), None)
         yield FrameData(
             frame=f,
             camera=s.camera_at(f) if s else None,
@@ -256,4 +260,5 @@ def frame_data_iter(
             trail=uv[lo : f + 1],
             trail_world=xyz[lo : f + 1],
             events=recent,
+            shot_kmh=last_hit.speed_kmh if last_hit else None,
         )
