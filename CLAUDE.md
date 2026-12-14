@@ -18,6 +18,7 @@ The user said explicitly **not** to copy or match tennis-6 (`../tennis-6`). Only
 ```bash
 uv run tennis8 ../tennis-6/input_videos/sample001.mp4               # full run -> runs/sample001/annotated.mp4
 uv run tennis8 ../tennis-6/input_videos/sample001.mp4 --from trajectory  # rerun one stage onward (court|people|ball|trajectory|render)
+uv run tennis8 "/Volumes/T7 Shield/project-tennis/tennis/clips/rally_5950.mp4" --court courts/raymond-20250605.json  # fixed wide-angle camera (user's own video, on the T7 drive)
 uv run pytest                                  # all tests (synthetic camera + simulated ball flights, ~25 s)
 uv run pytest tests/test_trajectory.py -k hit  # single test
 uv run ruff check src tests scripts && uv run pyright  # lint + types (both clean; keep them clean)
@@ -43,6 +44,7 @@ Non-obvious things that span files:
 - **World frame** (`court.py`): metres, right-handed. The origin is the net centre on the ground; x points right as seen from the near baseline, y points towards the *far* baseline, z points up. Making y point towards the camera made the frame left-handed, and the camera fit then put the camera underground.
 - **Camera** (`camera.py`): assumes square pixels, no skew, no lens distortion, and the principal point at the image centre. It fits focal length and pose to the 14 key points. The projected net (`court.NET_3D`) is the visual check: it is not used in the fit.
   - Per shot, `calibrate` on the median key points only decides whether the shot is a court view.
+  - **Fixed wide-angle camera** (`--court FILE`, the user's own recordings): the court model mislabels this view and the lens bows lines, so `fit_to_lines` fits one camera plus radial distortion (`Lens`) to the painted lines of a median background frame, anchored weakly by rough corners from the court file. Cameras stay pinhole in an undistorted *ideal* image; only the pipeline edges apply the lens (candidates and feet in, `ball_per_frame` and `Renderer` out). With no lens every path is unchanged.
   - The main broadcast camera zooms (and could pan) within a point, so downstream code uses a `CameraTrack`: one camera position for the shot, with rotation and focal length fitted on every frame (`fit_track`), then smoothed by a local line fit. Use `Scene.camera_at(frame)`; trajectory code takes the track and projects each observation with its own frame's camera.
 - **Keypoint order** follows the pretrained court model (`court.KEYPOINTS`, with "far" at the top of the frame). `tracknet.py` must keep the upstream layer names, or the checkpoints won't load.
 - **TrackNet inputs:**

@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .camera import Camera
+from .camera import Camera, Lens
 from .court import DOUBLES_HALF_WIDTH, HALF_LENGTH
 from .tracknet import best_device
 from .video import iter_frames
@@ -48,12 +48,14 @@ def _in_half(gx: float, gy: float, side: str) -> bool:
     return gy < 0 if side == "near" else gy > 0
 
 
-def select_players(people: pd.DataFrame, cameras: list[Camera | None]) -> pd.DataFrame:
-    """Per frame, the near and far player: frame, side, track_id, box, ground gx/gy (metres)."""
+def select_players(people: pd.DataFrame, cameras: list[Camera | None], lens: Lens | None = None) -> pd.DataFrame:
+    """Per frame, the near and far player: frame, side, track_id, box (raw pixels), ground gx/gy (metres)."""
     if people.empty:
         return pd.DataFrame(columns=["frame", "side", "track_id", "x1", "y1", "x2", "y2", "gx", "gy"])
     people = people.copy()
     feet = np.column_stack([(people.x1 + people.x2) / 2, people.y2])
+    if lens is not None:
+        feet = lens.undistort(feet)
     gx = np.full(len(people), np.nan)
     gy = np.full(len(people), np.nan)
     for frame, idx in people.groupby("frame").indices.items():

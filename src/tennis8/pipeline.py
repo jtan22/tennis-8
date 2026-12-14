@@ -9,8 +9,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .camera import Lens
 from .detect_ball import detect_ball_candidates
-from .detect_court import Scene, camera_per_frame, detect_court
+from .detect_court import Scene, camera_per_frame, detect_court, fixed_court, read_corners
 from .detect_players import detect_people, select_players
 from .render import Renderer, frame_data_iter
 from .trajectory import Event, ball_per_frame, choose_observations, reconstruct
@@ -24,7 +25,7 @@ STAGES = ["court", "people", "ball", "trajectory", "render"]
 
 class Run:
     def __init__(self, video: Path, run_dir: Path, models_dir: Path, rerun_from: str | None,
-                 max_frames: int | None, yolo_model: str) -> None:
+                 max_frames: int | None, yolo_model: str, court_file: Path | None = None) -> None:
         self.video = video
         self.dir = run_dir
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -32,6 +33,7 @@ class Run:
         self.force = set(STAGES[STAGES.index(rerun_from):]) if rerun_from else set()
         self.max_frames = max_frames
         self.yolo_model = yolo_model
+        self.court_file = court_file
         self.info = VideoInfo.read(video)
 
     def _stale(self, stage: str, *outputs: Path) -> bool:
@@ -46,6 +48,15 @@ class Run:
         out = self.dir / "court.json"
         if self._stale("court", out):
             done = self._timed("court")
+            if self.court_file is not None:
+                scenes = fixed_court(self.info, read_corners(self.court_file), self.max_frames)
+                out.write_text(json.dumps([s.to_dict() for s in scenes], indent=1))
+                s = scenes[0]
+                assert s.camera is not None and s.lens is not None
+                log.info("  fixed camera: lines median %.2fpx, f %.0f, k1 %.3f, k2 %.3f, centre %s m", s.camera.rms_px,
+                         s.camera.K[0, 0], s.lens.k1, s.lens.k2, np.round(s.camera.centre, 2).tolist())
+                done()
+                return scenes
             weights = ensure_weights(self.models_dir)["tracknet_court.pt"]
             cuts = find_scene_cuts(self.video, self.max_frames)
             with warnings.catch_warnings():
@@ -77,7 +88,7 @@ class Run:
             done()
         if self._stale("people", players_path) or "court" in self.force:
             people = pd.read_parquet(people_path)
-            select_players(people, camera_per_frame(scenes)).to_parquet(players_path)
+            select_players(people, camera_per_frame(scenes), lens_of(scenes)).to_parquet(players_path)
         return pd.read_parquet(players_path)
 
     def ball(self) -> pd.DataFrame:
@@ -96,6 +107,9 @@ class Run:
         if self._stale("trajectory", ball_path, events_path) or self.force & {"court", "people", "ball"}:
             done = self._timed("trajectory (3D fit)")
             n = scenes[-1].end
+            if lens := lens_of(scenes):
+                candidates = candidates.copy()
+                candidates[["x", "y"]] = lens.undistort(candidates[["x", "y"]].to_numpy())
             obs = choose_observations(candidates, n, [s.track for s in scenes if s.track is not None])
             flights, events = [], []
             for s in scenes:
@@ -104,7 +118,7 @@ class Run:
                 f, e = reconstruct(obs[s.start : s.end], s.track, self.info.fps, players, offset=s.start)
                 flights += f
                 events += e
-            ball_per_frame(flights, obs, camera_per_frame(scenes)).to_parquet(ball_path)
+            ball_per_frame(flights, obs, camera_per_frame(scenes), lens_of(scenes)).to_parquet(ball_path)
             events_path.write_text(json.dumps(
                 [{"frame": e.frame, "kind": e.kind, "player": e.player, "position": e.position.tolist(),
                   "speed_kmh": e.speed_kmh} for e in events], indent=1))
@@ -121,7 +135,7 @@ class Run:
             return
         done = self._timed("render")
         n = scenes[-1].end
-        renderer = Renderer(self.info.width, self.info.height)
+        renderer = Renderer(self.info.width, self.info.height, lens_of(scenes))
         with VideoWriter(output, self.info.fps, self.info.width, self.info.height) as writer:
             data = frame_data_iter(n, scenes, players, ball, events, self.info.fps)
             for frame, d in zip(iter_frames(self.video, n), data):
@@ -129,9 +143,14 @@ class Run:
         done()
 
 
+def lens_of(scenes: list[Scene]) -> Lens | None:
+    """The lens of a fixed-camera video (a single scene); broadcast video has none."""
+    return next((s.lens for s in scenes if s.lens is not None), None)
+
+
 def run(video: Path, output: Path, run_dir: Path, models_dir: Path, rerun_from: str | None = None,
-        max_frames: int | None = None, yolo_model: str = "yolo26x.pt") -> Path:
-    r = Run(video, run_dir, models_dir, rerun_from, max_frames, yolo_model)
+        max_frames: int | None = None, yolo_model: str = "yolo26x.pt", court_file: Path | None = None) -> Path:
+    r = Run(video, run_dir, models_dir, rerun_from, max_frames, yolo_model, court_file)
     scenes = r.court()
     players = r.players(scenes)
     candidates = r.ball()

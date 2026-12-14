@@ -3,15 +3,19 @@
 A single view of a planar court fixes the camera if we assume square pixels, no
 skew, no lens distortion and the principal point at the image centre; only the
 focal length and pose are then unknown.
+
+A fixed wide-angle camera (not broadcast) adds radial distortion: `fit_to_lines` fits it, and a `Lens`
+keeps the cameras themselves pinhole by mapping raw pixels to an ideal image.
 """
 
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
+from scipy.ndimage import map_coordinates
 from scipy.optimize import least_squares
 
-from .court import KEYPOINTS_3D
+from .court import KEYPOINTS_3D, LINES
 
 
 @dataclass
@@ -64,6 +68,52 @@ class Camera:
         )
 
 
+@dataclass
+class Lens:
+    """Radial distortion of a wide-angle lens, mapping raw image pixels to and from an ideal pinhole image.
+
+    Everything 3D (cameras, trajectory) works in the ideal image; detections are undistorted on the
+    way in and drawing is distorted on the way out. Broadcast lenses need none of this (no Lens).
+    """
+
+    k1: float
+    k2: float
+    f: float  # px, of the ideal image (same as its Camera)
+    width: int
+    height: int
+
+    def _K(self) -> np.ndarray:
+        return _intrinsics(self.f, self.width, self.height)
+
+    def undistort(self, uv: np.ndarray) -> np.ndarray:
+        """Raw image points (N, 2) -> ideal image points; NaN rows stay NaN."""
+        uv = np.atleast_2d(np.asarray(uv, float))
+        out = np.full_like(uv, np.nan)
+        ok = ~np.isnan(uv).any(axis=1)
+        if ok.any():
+            K = self._K()
+            # More iterations than the default 5: at the frame corners k1 of about -0.3 needs them.
+            out[ok] = cv2.undistortPoints(uv[ok].reshape(-1, 1, 2), K, np.array([self.k1, self.k2, 0, 0.0]), R=None, P=K,
+                                          criteria=(cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 50, 1e-6)
+                                          ).reshape(-1, 2)
+        return out
+
+    def distort(self, uv: np.ndarray) -> np.ndarray:
+        """Ideal image points (N, 2) -> raw image points."""
+        uv = np.atleast_2d(np.asarray(uv, float))
+        c = np.array([self.width / 2, self.height / 2])
+        n = (uv - c) / self.f
+        r2 = (n**2).sum(axis=1, keepdims=True)
+        return c + n * (1 + self.k1 * r2 + self.k2 * r2**2) * self.f
+
+    def to_dict(self) -> dict:
+        return {"k1": self.k1, "k2": self.k2, "f": self.f, "width": self.width, "height": self.height}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Lens":
+        return cls(d["k1"], d["k2"], d["f"], d["width"], d["height"])
+
+
 def _intrinsics(f: float, width: int, height: int) -> np.ndarray:
     return np.array([[f, 0, width / 2], [0, f, height / 2], [0, 0, 1.0]])
 
@@ -112,6 +162,57 @@ def calibrate(image_points: np.ndarray, width: int, height: int, outlier_px: flo
     return Camera(
         _intrinsics(params[0], width, height), R, params[4:7].copy(), width, height, float(np.sqrt((per_point**2).mean()))
     )
+
+
+LINE_CAP_PX = 25.0  # a line sample farther than this from paint counts as missing (occluded, off-frame)
+
+
+def fit_to_lines(line_dist: np.ndarray, corners: np.ndarray, line_step_m: float = 0.1) -> tuple[Camera, Lens, float]:
+    """A fixed camera with radial distortion, fitted to the painted court lines.
+
+    line_dist is each pixel's distance to the nearest painted-line pixel (a distance transform), corners
+    are rough keypoints (14, 2; NaN where unknown) read off the frame. Corners alone leave the lens poorly
+    fixed and the line term alone falls into a court shrunk by one line, so the corners stay in the fit
+    as a weak anchor. Returns the ideal-image camera, its lens and the median line residual (px).
+    """
+    height, width = line_dist.shape
+    start = calibrate(corners, width, height)
+    if start is None:
+        raise ValueError("need at least 6 corners for a starting camera")
+    samples = []
+    for a, b in LINES:
+        length = np.hypot(b[0] - a[0], b[1] - a[1])
+        if length < 1.0:  # centre marks: too short to locate
+            continue
+        s = np.linspace(0, 1, int(length / line_step_m) + 1)[:, None]
+        samples.append(np.column_stack([np.add(a, s * np.subtract(b, a)), np.zeros(len(s))]))
+    obj = np.concatenate(samples)
+    known = ~np.isnan(corners).any(axis=1)
+
+    def project(p: np.ndarray, pts: np.ndarray) -> np.ndarray:
+        q, _ = cv2.projectPoints(pts, p[1:4], p[4:7], _intrinsics(p[0], width, height), np.r_[p[7:9], 0, 0])
+        return q.reshape(-1, 2)
+
+    def line_residuals(p: np.ndarray) -> np.ndarray:
+        q = project(p, obj)
+        inside = (q[:, 0] >= 0) & (q[:, 0] < width - 1) & (q[:, 1] >= 0) & (q[:, 1] < height - 1)
+        r = np.full(len(q), LINE_CAP_PX)
+        r[inside] = np.minimum(map_coordinates(line_dist, [q[inside, 1], q[inside, 0]], order=1), LINE_CAP_PX)
+        return r
+
+    def residuals(p: np.ndarray) -> np.ndarray:
+        corner = (project(p, KEYPOINTS_3D[known]) - corners[known]).ravel() / 3.0
+        return np.r_[line_residuals(p), corner]
+
+    params = np.r_[start.K[0, 0], cv2.Rodrigues(start.R)[0].ravel(), start.t, 0.0, 0.0]
+    scale = np.r_[100, 0.01, 0.01, 0.01, 0.1, 0.1, 0.1, 0.05, 0.05]
+    for f_scale in (8.0, 3.0, 1.5):  # wide basin first, then tight on the paint
+        params = least_squares(residuals, params, loss="soft_l1", f_scale=f_scale, x_scale=scale, diff_step=1e-3).x
+    R, _ = cv2.Rodrigues(params[1:4])
+    f = float(params[0])
+    lens = Lens(float(params[7]), float(params[8]), f, width, height)
+    line_px = float(np.median(line_residuals(params)))
+    return Camera(_intrinsics(f, width, height), R, params[4:7].copy(), width, height, line_px), lens, line_px
 
 
 @dataclass

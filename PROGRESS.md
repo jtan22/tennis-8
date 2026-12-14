@@ -235,6 +235,29 @@ Done 14:21–15:24 (about 2.5 min per clip): all 24 clips ran without errors. Al
 
 Diagnostics this session (scratchpad, not in the repo): `traj.py CLIP...` reruns only the trajectory stage (no render, ~25 s a clip; 5 in parallel did all 27 in a few minutes); `diff.py BASE` lists events that changed against a copy of `runs/*/events.json`.
 
+## Own video (2026-12-14, started session 8)
+
+**Step 1 done:** `/Volumes/T7 Shield/project-tennis/tennis/clips/rally_5950.mp4` (on the T7 drive: the internal disk is nearly full) = source 59:50–61:00, 1080p, 4196 frames. The source is variable frame rate (avg 59.97, `r_frame_rate` 59/1), so it was cut with `fps=60000/1001` to a constant 59.94; without that, ffmpeg wrote 59 fps and dropped 67 frames. Step 2 (unchanged run, session 8, before the fixed-camera mode): the court stage found no court view in any frame (pretrained court model fails on this view); the people stage then crashed with the internal disk full (torch had no temp dir). Rerun after freeing space. (Disk: 10 GB of `qa-timing-*` temp folders left by knowledge-base `lib/qa.py` were deleted with the user's OK.)
+
+**Court diagnosis (session 8):** the court model *does* return points, but calibration rejects them (rms 76 px): 0, 4 and 8 sit on the wrong lines (8 is on the near service line, 269 px off), and the lens bows the near baseline about 35 px, which a pinhole camera can't fit. Undistorting won't fix the labels. From this camera height the far service line projects onto the net tape (ray angles 0.128 vs 0.132 rad), so 8, 9 and 12 are unusable anyway.
+
+**Prototype that works (scratchpad, not in the repo):** fit one fixed camera with radial distortion to the painted lines. Median of 41 frames -> white-line mask (top-hat > 25, S < 90, V > 150) -> distance transform; least squares over f, rvec, tvec, k1, k2 (principal point at centre) on samples along `court.LINES` minus the far service line, plus a weak anchor (/3) to corners read by eye off the background frame (1080p): 0 (698,234), 4 (750,234), 6 (1106,235), 1 (1158,235), 2 (63,765), 5 (230,778), 7 (1612,780), 3 (1778,765), 10 (497,486), 11 (1345,488), 13 (922,486). Result: f 1304 px, k1 -0.274, k2 0.037, centre (0.11, -17.89, 3.75) m, line median 1.05 px; the projected net posts (not fitted) land within about 10 px of the real ones. Starting from the court model's points instead falls into a wrong minimum (court shrunk by one line).
+
+**Steps 1-2 of that plan done (session 8, user OK):**
+
+- `camera.Lens` (k1, k2): cameras stay pinhole in an *ideal* (undistorted) image. Lens is applied only at the edges: ball candidates and player feet are undistorted on the way in (`pipeline`, `select_players`), `ball_per_frame` writes raw pixels, and `Renderer` distorts what it projects (court lines sampled densely so they bow). The trajectory code is untouched (it fits through linear `cam.P`, which can't carry distortion).
+- `camera.fit_to_lines` + `detect_court.fixed_court`: median background (41 frames) -> `line_distance` -> fit f, pose, k1, k2, with the rough corners as a weak anchor. `--court courts/raymond-20250605.json` turns it on; `Scene.lens` is cached in `court.json`. The court stage takes 14 s instead of 8 min.
+- On rally_5950: lines median 1.00 px, f 1320, k1 -0.313, k2 0.076, centre (0.10, -17.93, 3.73) m. k1 differs from the prototype's -0.274 (all lines now, denser samples): the lines fit both, as focal length, distance and k1 trade off along the paint; the corners settle that to about 2-3 px between the lines (see `test_fits_fixed_wide_angle_camera_to_lines`). Render of frame 600 checked: lines on the paint, net on the net.
+- Broadcast unchanged: trajectory rerun on all 5 labelled clips gives byte-identical `events.json`, 169/175. 34 tests pass; ruff and pyright clean.
+
+**Next:** step 3, the people and ball stages on rally_5950 (about 25 min): does YOLO find the far player (about 45 px tall), how does TrackNet do. Then step 4, frame counts tuned for 25 fps -> seconds, and trajectory/render.
+
+`/Volumes/T7 Shield/project-tennis/tennis/20250605-TennisWithRaymond.mp4` (external drive, 29 GB): 4K HEVC about 60 fps, 63 min, fixed camera high behind the near baseline. Ball about 30 px mid-court and 15 px at the far baseline, sharp: much better for tracking than the broadcast clips. Assessed in session `08fa155d`; preview frames in `/tmp/ai-only-test/raymond/`.
+
+Needs: lens distortion (wide angle, the near baseline bows; `camera.py` assumes none), a mask for the second court on the right, a rally clip (60 min is about 30 h at the current speed), the far player is about 90 px tall at 4K (YOLO input size or crop), frame-count settings tuned for 25 fps, and hand labels.
+
+Proposed plan, waiting for the user's OK: (1) cut about 59:50-61:00 to 1080p60 into `../clips/`; (2) run the pipeline unchanged to see what breaks; (3) fit k1(/k2) lens distortion once and treat the clip as one fixed shot; (4) court mask on detections; (5) frame counts to seconds; (6) labels (draft from output, user corrects); keep 169/175 and the checks green.
+
 ## Resume
 
 From `tennis-8/`, say "resume per PROGRESS.md". Read `CLAUDE.md` first.

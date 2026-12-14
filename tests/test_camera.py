@@ -1,8 +1,9 @@
+import cv2
 import numpy as np
 import pytest
 from conftest import look_at_camera
 
-from tennis8.camera import CameraTrack, calibrate, fit_track
+from tennis8.camera import CameraTrack, Lens, calibrate, fit_to_lines, fit_track
 from tennis8.court import KEYPOINTS_3D
 
 
@@ -68,3 +69,52 @@ def test_track_round_trip_and_static(broadcast_camera):
     np.testing.assert_allclose(back.project(X, 6), broadcast_camera.project(X), atol=1e-6)
     np.testing.assert_allclose(back.P([5, 7])[1], broadcast_camera.P, atol=1e-6)
     np.testing.assert_allclose(back.at(0).project(X), broadcast_camera.project(X), atol=1e-6)  # clamps
+
+
+def _court_image(cam, lens) -> np.ndarray:
+    """Painted court lines as a wide-angle lens would show them: white on dark green."""
+    from tennis8.court import LINES
+
+    img = np.full((cam.height, cam.width, 3), (40, 110, 40), np.uint8)
+    s = np.linspace(0, 1, 200)[:, None]
+    for a, b in LINES:
+        ground = np.column_stack([np.add(a, s * np.subtract(b, a)), np.zeros(len(s))])
+        cv2.polylines(img, [lens.distort(cam.project(ground)).round().astype(np.int32)], False, (255, 255, 255), 3)
+    return img
+
+
+def test_lens_round_trip():
+    lens = Lens(-0.27, 0.04, 1300.0, 1920, 1080)
+    uv = np.array([[0.0, 0.0], [1919.0, 1079.0], [960.0, 540.0], [100.0, 800.0], [np.nan, np.nan]])
+    back = lens.distort(lens.undistort(uv))
+    np.testing.assert_allclose(back[:4], uv[:4], atol=0.01)
+    assert np.isnan(back[4]).all()
+
+
+def test_fits_fixed_wide_angle_camera_to_lines():
+    """The near baseline bows; rough corners plus the paint recover the lens and the camera."""
+    from tennis8.detect_court import line_distance
+
+    cam = look_at_camera((0.1, -17.9, 3.75), (0.0, 2.0, 0.0), f=1300.0)
+    lens = Lens(-0.27, 0.04, 1300.0, 1920, 1080)
+    corners = lens.distort(cam.project(KEYPOINTS_3D)) + np.random.default_rng(0).normal(0, 4.0, (14, 2))
+    corners[[8, 9, 12]] = np.nan  # hidden behind the net tape from this height
+    fitted, fitted_lens, line_px = fit_to_lines(line_distance(_court_image(cam, lens)), corners)
+    assert line_px < 1.5
+    assert abs(fitted_lens.k1 - lens.k1) < 0.04
+    assert np.linalg.norm(fitted.centre - cam.centre) < 0.3
+    grid = np.array([[x, y, 0.0] for x in (-5.0, 0.0, 5.0) for y in (-11.0, -6.0, 0.0, 6.0, 11.0)])
+    err = np.linalg.norm(fitted_lens.distort(fitted.project(grid)) - lens.distort(cam.project(grid)), axis=1)
+    # The lines alone leave focal length, distance and k1 trading off with the lines still matched; the
+    # rough corners settle that only to about their own accuracy, so points between the lines move a little.
+    assert err.max() < 4.0
+
+
+def test_scene_round_trip_keeps_lens(broadcast_camera):
+    from tennis8.detect_court import Scene
+
+    lens = Lens(-0.27, 0.04, 2800.0, 1920, 1080)
+    scene = Scene(0, 10, broadcast_camera.project(KEYPOINTS_3D), broadcast_camera,
+                  CameraTrack.static(broadcast_camera, 0, 10), None, lens)
+    back = Scene.from_dict(scene.to_dict())
+    assert back.lens == lens

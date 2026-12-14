@@ -30,7 +30,7 @@ from itertools import pairwise
 import numpy as np
 import pandas as pd
 
-from .camera import Camera, CameraTrack
+from .camera import Camera, CameraTrack, Lens
 from .court import DOUBLES_HALF_WIDTH, HALF_LENGTH, NET_CENTRE_HEIGHT, NET_POST_HEIGHT, NET_POST_X
 
 G = 9.81
@@ -1316,8 +1316,12 @@ def _set_shot_speeds(flights: list[Flight], events: list[Event], fps: float) -> 
         hit.speed_kmh = launch_speed(hit.position, nxt.position, duration, fps, after.lift) * 3.6
 
 
-def ball_per_frame(flights: list[Flight], obs: np.ndarray, cameras: list[Camera | None]) -> pd.DataFrame:
-    """Per frame: observed image point, fitted 3D position, and its projection (when in flight)."""
+def ball_per_frame(flights: list[Flight], obs: np.ndarray, cameras: list[Camera | None],
+                   lens: Lens | None = None) -> pd.DataFrame:
+    """Per frame: observed image point, fitted 3D position, and its projection (when in flight).
+
+    With a lens, obs and the cameras are in the ideal image; the image points written out are raw pixels.
+    """
     n = len(obs)
     out = pd.DataFrame({"frame": np.arange(n), "obs_x": obs[:, 0], "obs_y": obs[:, 1]})
     for col in ("X", "Y", "Z", "u", "v", "speed_kmh"):
@@ -1335,4 +1339,7 @@ def ball_per_frame(flights: list[Flight], obs: np.ndarray, cameras: list[Camera 
                 out.loc[f, ["u", "v"]] = cam.project(X[j])[0]
         out.loc[frames, "speed_kmh"] = np.linalg.norm(V, axis=1) * 3.6
         out.loc[frames, "flight"] = i
+    if lens is not None:
+        for x, y in (("obs_x", "obs_y"), ("u", "v")):
+            out[[x, y]] = lens.distort(out[[x, y]].to_numpy())
     return out

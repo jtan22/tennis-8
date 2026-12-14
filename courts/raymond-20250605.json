@@ -1,0 +1,8 @@
+{
+ "note": "20250605-TennisWithRaymond.mp4 cut to 1920x1080, fixed camera. Rough corners read by eye off the background frame (keypoint index -> raw pixel); 8, 9, 12 left out: from this camera the far service line sits behind the net tape.",
+ "corners": {
+  "0": [698, 234], "4": [750, 234], "6": [1106, 235], "1": [1158, 235],
+  "2": [63, 765], "5": [230, 778], "7": [1612, 780], "3": [1778, 765],
+  "10": [497, 486], "11": [1345, 488], "13": [922, 486]
+ }
+}

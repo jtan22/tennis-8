@@ -1,5 +1,6 @@
 """Court keypoints per frame of each camera shot, and the cameras fitted to them."""
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,7 +8,7 @@ import cv2
 import numpy as np
 import torch
 
-from .camera import Camera, CameraTrack, calibrate, fit_track
+from .camera import Camera, CameraTrack, Lens, calibrate, fit_to_lines, fit_track
 from .tracknet import best_device, load_tracknet
 from .video import VideoInfo, iter_frames
 
@@ -22,6 +23,7 @@ class Scene:
     camera: Camera | None  # fitted to the median keypoints; None if the shot is no court view
     track: CameraTrack | None = None  # per-frame cameras (the camera pans and zooms)
     frame_keypoints: np.ndarray | None = None  # (end - start, 14, 2)
+    lens: Lens | None = None  # fixed wide-angle camera: cameras are in the undistorted (ideal) image
 
     def camera_at(self, frame: int) -> Camera | None:
         return self.track.at(frame) if self.track is not None else self.camera
@@ -42,6 +44,7 @@ class Scene:
             "camera": self.camera.to_dict() if self.camera else None,
             "track": self.track.to_dict() if self.track else None,
             "frame_keypoints": [pts(k) for k in self.frame_keypoints] if self.frame_keypoints is not None else None,
+            "lens": self.lens.to_dict() if self.lens else None,
         }
 
     @classmethod
@@ -54,8 +57,9 @@ class Scene:
         if track is None and camera is not None:  # cache from before per-frame cameras
             track = CameraTrack.static(camera, d["start"], d["end"] - d["start"])
         fk = d.get("frame_keypoints")
+        lens = Lens.from_dict(d["lens"]) if d.get("lens") else None
         return cls(d["start"], d["end"], arr(d["keypoints"]), camera, track,
-                   np.stack([arr(k) for k in fk]) if fk else None)
+                   np.stack([arr(k) for k in fk]) if fk else None, lens)
 
 
 def _decode(heatmaps: np.ndarray, sx: float, sy: float) -> np.ndarray:
@@ -121,6 +125,45 @@ def detect_court(
         track = fit_track(frame_kps, camera, a) if camera is not None else None
         scenes.append(Scene(a, b, kps, camera, track, frame_kps if camera is not None else None))
     return scenes
+
+
+def background(path: Path, n_frames: int, samples: int = 41) -> np.ndarray:
+    """Median of frames spread over the video: a fixed camera's empty court, players and ball gone."""
+    cap = cv2.VideoCapture(str(path))
+    frames = []
+    try:
+        for i in np.linspace(0, n_frames - 1, samples).astype(int):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(i))
+            ok, frame = cap.read()
+            if ok:
+                frames.append(frame)
+    finally:
+        cap.release()
+    return np.median(np.stack(frames), axis=0).astype(np.uint8)
+
+
+def line_distance(img: np.ndarray) -> np.ndarray:
+    """Distance (px) from each pixel to the nearest painted court line: thin, bright and unsaturated."""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    sat = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)[..., 1]
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)))
+    paint = ((tophat > 25) & (sat < 90) & (gray > 150)).astype(np.uint8)
+    return cv2.distanceTransform(1 - paint, cv2.DIST_L2, 5)
+
+
+def read_corners(path: Path) -> np.ndarray:
+    """Court file: {"corners": {"<keypoint index>": [x, y], ...}} in raw pixels of the video."""
+    corners = np.full((14, 2), np.nan)
+    for k, xy in json.loads(path.read_text())["corners"].items():
+        corners[int(k)] = xy
+    return corners
+
+
+def fixed_court(info: VideoInfo, corners: np.ndarray, max_frames: int | None = None) -> list[Scene]:
+    """One scene for a fixed camera, fitted with its lens to the court lines of the background frame."""
+    n_frames = min(info.frame_count, max_frames) if max_frames else info.frame_count
+    camera, lens, _ = fit_to_lines(line_distance(background(info.path, n_frames)), corners)
+    return [Scene(0, n_frames, corners, camera, CameraTrack.static(camera, 0, n_frames), None, lens)]
 
 
 def camera_per_frame(scenes: list[Scene]) -> list[Camera | None]:

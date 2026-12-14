@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from .camera import Camera
+from .camera import Camera, Lens
 from .court import DOUBLES_HALF_WIDTH, HALF_LENGTH, LINES, NET_3D, NET_CENTRE_HEIGHT, NET_POST_X, SERVICE_LINE_Y
 from .detect_court import Scene
 from .trajectory import Event
@@ -52,8 +52,9 @@ class FrameData:
 
 
 class Renderer:
-    def __init__(self, width: int, height: int) -> None:
+    def __init__(self, width: int, height: int, lens: Lens | None = None) -> None:
         self.w, self.h = width, height
+        self.lens = lens  # cameras are in the ideal image; drawing goes back to raw pixels
         self.s = height / 1080  # scale everything relative to 1080p
         # Bird's-eye panel: top right, far baseline at the top.
         self.be_ppm = 15 * self.s
@@ -70,12 +71,26 @@ class Renderer:
 
     # --- overlays on the camera image ------------------------------------------------------
 
+    def _project(self, cam: Camera, points: np.ndarray) -> np.ndarray:
+        """World points -> raw image points."""
+        p = cam.project(points)
+        return self.lens.distort(p) if self.lens is not None else p
+
     def _court(self, img: np.ndarray, cam: Camera, kps: np.ndarray | None) -> None:
         layer = img.copy()
-        for a, b in LINES:
-            p = cam.project(np.array([[*a, 0.0], [*b, 0.0]]))
-            cv2.line(layer, _pt(p[0]), _pt(p[1]), COURT, max(2, int(3 * self.s)), cv2.LINE_AA)
-        net = cam.project(NET_3D)
+        if self.lens is None:
+            for a, b in LINES:
+                p = cam.project(np.array([[*a, 0.0], [*b, 0.0]]))
+                cv2.line(layer, _pt(p[0]), _pt(p[1]), COURT, max(2, int(3 * self.s)), cv2.LINE_AA)
+            net = cam.project(NET_3D)
+        else:  # straight lines bow through a wide-angle lens
+            s = np.linspace(0, 1, 40)[:, None]
+            for a, b in LINES:
+                ground = np.column_stack([np.add(a, s * np.subtract(b, a)), np.zeros(len(s))])
+                p = self._project(cam, ground)
+                cv2.polylines(layer, [p.round().astype(np.int32)], False, COURT, max(2, int(3 * self.s)), cv2.LINE_AA)
+            net = self._project(cam, np.concatenate([NET_3D[i] + s * (NET_3D[i + 1] - NET_3D[i])
+                                                     for i in range(len(NET_3D) - 1)]))
         cv2.polylines(layer, [net.round().astype(np.int32)], False, NET, max(2, int(3 * self.s)), cv2.LINE_AA)
         cv2.addWeighted(layer, 0.7, img, 0.3, 0, img)
         if kps is not None:
@@ -109,7 +124,7 @@ class Renderer:
             cv2.circle(img, (int(b.u), int(b.v)), int(11 * self.s), BALL, 2, cv2.LINE_AA)
             if d.camera is not None and not np.isnan(b.Z):
                 # Shadow: where the ball is above the ground, so its height is visible in the picture.
-                shadow = d.camera.project(np.array([[b.X, b.Y, 0.0]]))[0]
+                shadow = self._project(d.camera, np.array([[b.X, b.Y, 0.0]]))[0]
                 cv2.line(img, (int(b.u), int(b.v)), _pt(shadow), BALL, 1, cv2.LINE_AA)
                 cv2.circle(img, _pt(shadow), int(4 * self.s), BALL, -1, cv2.LINE_AA)
                 # The shot's speed off the racket: the fitted speed at any one frame is too loose to show.
@@ -123,7 +138,7 @@ class Renderer:
         if d.camera is None:
             return
         for e in d.events:
-            p = d.camera.project(e.position[None])[0]
+            p = self._project(d.camera, e.position[None])[0]
             if e.kind == "bounce":
                 cv2.ellipse(img, _pt(p), (int(14 * self.s), int(6 * self.s)), 0, 0, 360, BOUNCE, 2, cv2.LINE_AA)
             else:
