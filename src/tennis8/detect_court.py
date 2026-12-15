@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from .camera import Camera, CameraTrack, Lens, calibrate, fit_to_lines, fit_track
+from .court import DOUBLES_HALF_WIDTH
 from .tracknet import best_device, load_tracknet
 from .video import VideoInfo, iter_frames
 
@@ -164,6 +165,33 @@ def fixed_court(info: VideoInfo, corners: np.ndarray, max_frames: int | None = N
     n_frames = min(info.frame_count, max_frames) if max_frames else info.frame_count
     camera, lens, _ = fit_to_lines(line_distance(background(info.path, n_frames)), corners)
     return [Scene(0, n_frames, corners, camera, CameraTrack.static(camera, 0, n_frames), None, lens)]
+
+
+# Run-off beside the doubles lines where our ball can still be low. On rally_5950 our candidates' lines
+# of sight reach the ground within 8.5 m of the centre line and the court alongside's from 12.5 m.
+SIDE_MARGIN_M = 5.0
+HIGH_M = 2.5  # beyond that margin, only a ball at least this high can still be over our side
+
+
+def on_our_court(camera: Camera, uv: np.ndarray) -> np.ndarray:
+    """Whether each ideal-image point (N, 2) can be our ball rather than one on a court alongside.
+
+    From one camera a point is only a line of sight. Our ball is somewhere on it above the ground: if the
+    line reaches the ground within the side margin, it can be ours. If it reaches the ground beyond, our
+    ball would have to be on it before it leaves the margin, so at least as high as the line is there;
+    a court alongside sits low on such lines (about 1 m on rally_5950's), our lobs high on them.
+    """
+    uv = np.atleast_2d(uv)
+    rays = (np.linalg.inv(camera.K) @ np.vstack([uv.T, np.ones(len(uv))])).T @ camera.R
+    c = camera.centre
+    side = DOUBLES_HALF_WIDTH + SIDE_MARGIN_M
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s_ground = -c[2] / rays[:, 2]
+        ground_x = c[0] + s_ground * rays[:, 0]
+        s_side = (np.sign(rays[:, 0]) * side - c[0]) / rays[:, 0]
+        z_side = c[2] + s_side * rays[:, 2]
+    upward = rays[:, 2] >= 0
+    return upward | (np.abs(ground_x) <= side) | (z_side >= HIGH_M)
 
 
 def camera_per_frame(scenes: list[Scene]) -> list[Camera | None]:

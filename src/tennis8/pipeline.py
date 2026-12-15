@@ -11,7 +11,7 @@ import pandas as pd
 
 from .camera import Lens
 from .detect_ball import detect_ball_candidates
-from .detect_court import Scene, camera_per_frame, detect_court, fixed_court, read_corners
+from .detect_court import Scene, camera_per_frame, detect_court, fixed_court, on_our_court, read_corners
 from .detect_players import detect_people, select_players
 from .render import Renderer, frame_data_iter
 from .trajectory import Event, ball_per_frame, choose_observations, reconstruct
@@ -110,7 +110,11 @@ class Run:
             if lens := lens_of(scenes):
                 candidates = candidates.copy()
                 candidates[["x", "y"]] = lens.undistort(candidates[["x", "y"]].to_numpy())
-            obs = choose_observations(candidates, n, [s.track for s in scenes if s.track is not None])
+                camera = scenes[0].camera
+                assert camera is not None
+                # A fixed wide view also sees the court alongside, whose ball can outlast ours as a tracklet.
+                candidates = candidates.loc[on_our_court(camera, candidates[["x", "y"]].to_numpy())]
+            obs = choose_observations(candidates, n, self.info.fps, [s.track for s in scenes if s.track is not None])
             flights, events = [], []
             for s in scenes:
                 if s.track is None:

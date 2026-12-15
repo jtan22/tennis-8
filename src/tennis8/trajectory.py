@@ -42,10 +42,17 @@ AIR_K = 1.225 * np.pi * 0.033**2 / (2 * 0.057)
 K_DRAG = 0.69 * AIR_K
 INLIER_PX = 25.0  # residual cap: detections further than this from an arc count as outliers
 SEGMENT_PENALTY = 2 * INLIER_PX**2
-MIN_OBS = 6
-MIN_LEN, MAX_LEN = 6, 100
-GROUND_LEAD_FRAMES = 0.5  # fallback arcs touch the ground this long before their first (or after their last) observation
+# Spans in seconds and on-screen speeds in px/s, so 60 fps video gets the same spans as the 25 fps
+# broadcast clips these were tuned on (the values are those clips' frame counts / 25).
+MIN_OBS_S = 0.24  # an arc needs as many detections as this long a run has
+MIN_LEN_S, MAX_LEN_S = 0.24, 4.0
+GROUND_LEAD_S = 0.02  # fallback arcs touch the ground this long before their first (or after their last) observation
 GROUND_RETRY_PENALTY = SEGMENT_PENALTY
+
+
+def _n(seconds: float, fps: float) -> int:
+    """Frames (or detections) in a run this long."""
+    return max(1, round(seconds * fps))
 
 
 @dataclass
@@ -70,14 +77,15 @@ class Segment:
 
 def drop_static(
     cands: pd.DataFrame,
+    fps: float,
     tracks: list[CameraTrack] | None = None,
     radius: float = 4.0,
-    min_repeats: int = 4,
-    min_frame_gap: int = 4,
+    min_repeats_s: float = 0.16,
+    min_gap_s: float = 0.16,
 ) -> pd.DataFrame:
     """Remove blobs that sit still across many frames (logos, a ball lying on court).
 
-    Only repeats at least min_frame_gap frames apart count, so a distant ball that
+    Only repeats at least min_gap_s apart count, so a distant ball that
     moves just a few pixels per frame is not mistaken for a static blob. With the shots'
     camera tracks, a blob also counts as static when it is still in its shot's reference view: a
     ball lying on court slides across the screen while the camera pans, but TV graphics do not.
@@ -85,7 +93,8 @@ def drop_static(
     if cands.empty:
         return cands
     fr = cands.frame.to_numpy()
-    far_apart = np.abs(fr[:, None] - fr[None, :]) >= min_frame_gap
+    far_apart = np.abs(fr[:, None] - fr[None, :]) >= _n(min_gap_s, fps)
+    min_repeats = _n(min_repeats_s, fps)
 
     def repeats(xy: np.ndarray) -> np.ndarray:
         d = np.hypot(xy[:, None, 0] - xy[None, :, 0], xy[:, None, 1] - xy[None, :, 1])
@@ -103,8 +112,10 @@ def drop_static(
     return cands.loc[~static]
 
 
-def link_tracklets(cands: pd.DataFrame, max_gap: int = 3, max_step_px: float = 150.0) -> pd.Series:
+def link_tracklets(cands: pd.DataFrame, fps: float, max_gap_s: float = 0.12, max_speed_px_s: float = 3750.0
+                   ) -> pd.Series:
     """Greedy constant-velocity linking; returns a tracklet id per candidate row."""
+    max_gap, max_step_px = _n(max_gap_s, fps), max_speed_px_s / fps
     ids = pd.Series(-1, index=cands.index)
     active: list[dict] = []  # {id, frame, pos, vel}
     next_id = 0
@@ -139,15 +150,16 @@ def link_tracklets(cands: pd.DataFrame, max_gap: int = 3, max_step_px: float = 1
     return ids
 
 
-def choose_observations(cands: pd.DataFrame, n_frames: int, tracks: list[CameraTrack] | None = None) -> np.ndarray:
+def choose_observations(cands: pd.DataFrame, n_frames: int, fps: float, tracks: list[CameraTrack] | None = None
+                        ) -> np.ndarray:
     """One (x, y) per frame (NaN if none): the candidate on the longest tracklet."""
     obs = np.full((n_frames, 2), np.nan)
-    cands = drop_static(cands, tracks)
+    cands = drop_static(cands, fps, tracks)
     if cands.empty:
         return obs
-    cands = cands.assign(tracklet=link_tracklets(cands))
+    cands = cands.assign(tracklet=link_tracklets(cands, fps))
     length = cands.groupby("tracklet").frame.transform("size")
-    cands = cands[length >= 3].assign(length=length)
+    cands = cands[length >= _n(0.12, fps)].assign(length=length)
     for frame, grp in cands.groupby("frame"):
         f = int(frame)  # type: ignore[arg-type]
         if f < n_frames:
@@ -233,8 +245,8 @@ def _segment_cost(frames: np.ndarray, uv: np.ndarray, cam: CameraTrack, fps: flo
         # behind the camera. Try it as an arc that starts with a bounce, or ends with one (a serve
         # starts high, so only its landing can pin it), which pins depth. Only arcs the free fit rejects
         # get this, at a price, so arcs that fit freely keep their segmentation.
-        cost, params = _segment_cost_fit(frames, uv, cam, fps, -GROUND_LEAD_FRAMES / fps)
-        t_end = (frames[-1] - frames[0]) / fps + GROUND_LEAD_FRAMES / fps
+        cost, params = _segment_cost_fit(frames, uv, cam, fps, -GROUND_LEAD_S)
+        t_end = (frames[-1] - frames[0]) / fps + GROUND_LEAD_S
         end_cost, end_params = _segment_cost_fit(frames, uv, cam, fps, t_end)
         # Pinning the end lets loose detections (a dead ball, a fault into the net, a volley the fit
         # moves) pass as arcs. On the clips, only serve-shaped ones were right.
@@ -262,7 +274,7 @@ def _segment_cost_fit(
     keep = np.ones(len(frames), bool)
     params = np.zeros(9)
     for _ in range(2):
-        if keep.sum() < MIN_OBS:
+        if keep.sum() < _n(MIN_OBS_S, fps):
             return np.inf, None
         fitted = fit_arc(frames[keep], uv[keep], cam.P(frames[keep]), fps, t0, ground_at)
         if fitted is None or not _plausible(fitted, (frames - t0) / fps):
@@ -282,6 +294,7 @@ def segment_rally(obs: np.ndarray, cam: CameraTrack, fps: float, offset: int = 0
     n = len(obs)
     seen = ~np.isnan(obs[:, 0])
     outlier_cost = INLIER_PX**2
+    min_len, max_len, min_obs = _n(MIN_LEN_S, fps), _n(MAX_LEN_S, fps), _n(MIN_OBS_S, fps)
     best = np.zeros(n + 1)
     choice: list[tuple[int, np.ndarray] | None] = [None] * (n + 1)
     for k in range(1, n + 1):
@@ -289,12 +302,12 @@ def segment_rally(obs: np.ndarray, cam: CameraTrack, fps: float, offset: int = 0
         choice[k] = None
         if not seen[k - 1]:
             continue  # arcs end on an observed frame
-        for length in range(MIN_LEN, min(MAX_LEN, k) + 1):
+        for length in range(min_len, min(max_len, k) + 1):
             s = k - length
             if not seen[s]:
                 continue
             idx = np.nonzero(seen[s:k])[0] + s
-            if len(idx) < MIN_OBS or len(idx) < 0.5 * length:
+            if len(idx) < min_obs or len(idx) < 0.5 * length:
                 continue
             cost, params = _segment_cost((idx + offset).astype(float), obs[idx], cam, fps)
             total = best[s] + SEGMENT_PENALTY + cost
@@ -315,10 +328,10 @@ def segment_rally(obs: np.ndarray, cam: CameraTrack, fps: float, offset: int = 0
 
 
 ISLAND_JUMP_K = 3.0  # an arc entered and left by on-screen jumps this many times its own speed is not the ball
-ISLAND_MIN_JUMP_PX = 40.0
+ISLAND_MIN_JUMP_PX_S = 1000.0  # ... and at least this fast (px/s)
 
 
-def _island_frames(segments: list[Segment], obs: np.ndarray, offset: int) -> list[int]:
+def _island_frames(segments: list[Segment], obs: np.ndarray, offset: int, fps: float) -> list[int]:
     """Frames (local) of arcs that the ball's detections on both sides jump into and out of.
 
     Near a hitter the detector can follow the racket or arm for several frames while missing the ball:
@@ -336,7 +349,7 @@ def _island_frames(segments: list[Segment], obs: np.ndarray, offset: int) -> lis
         jump = np.hypot(*(obs[outer] - obs[edge]))
         own = np.hypot(*(obs[inner] - obs[edge]))
         step = np.hypot(*(obs[outer + (outer - edge)] - obs[outer]))
-        return jump > max(ISLAND_JUMP_K * own, ISLAND_MIN_JUMP_PX) and step < jump / 2
+        return jump > max(ISLAND_JUMP_K * own, ISLAND_MIN_JUMP_PX_S / fps) and step < jump / 2
 
     out: list[int] = []
     for seg in segments:
@@ -378,25 +391,27 @@ MISS = -6.0  # log-likelihood when the image contradicts a state
 # contact, but a break can sit a frame or two off it; at 0.8, real hits were lost on other clips.
 BOX_REACH_W, BOX_REACH_H = 1.5, 0.45
 MIN_REACH_PX = 30.0
-AWAY_PX_PER_FRAME = 2.0  # on-screen vertical speed that says the ball heads to the other end
-BOUNCE_VX_N = 5  # observations each side for the on-screen vx check at a bounce
-BOUNCE_VX_TOL_PX = 5.0  # px/frame of noise allowed in that check
-TURN_VX_PX = 1.0  # on-screen sideways speed (px/frame) each side of a hit that reverses it
+AWAY_PX_S = 50.0  # on-screen vertical speed that says the ball heads to the other end
+BOUNCE_VX_S = 0.2  # run of observations each side for the on-screen vx check at a bounce
+BOUNCE_VX_TOL_PX_S = 125.0  # noise allowed in that check
+TURN_VX_PX_S = 25.0  # on-screen sideways speed each side of a hit that reverses it
 BOUNCE_VX_GAIN = 1.3  # a bounce does not speed the ball up (allowing for perspective)
-BOUNCE_DVY_PX = 5.0  # drop in on-screen vertical speed (px/frame) a bounce must show; seen: 10-50
+BOUNCE_DVY_PX_S = 125.0  # drop in on-screen vertical speed a bounce must show; seen: 250-1250
 BOUNCE_IN_M = 1.0  # margin around the court lines for an "in" bounce (image point is a frame or so off)
 
 
-def _image_point(frame: int, obs: np.ndarray) -> np.ndarray | None:
-    for d in (0, -1, 1, -2, 2):
+def _image_point(frame: int, obs: np.ndarray, fps: float) -> np.ndarray | None:
+    reach = _n(0.08, fps)
+    for d in sorted(range(-reach, reach + 1), key=lambda d: (abs(d), d)):
         f = frame + d
         if 0 <= f < len(obs) and not np.isnan(obs[f, 0]):
             return obs[f]
     return None
 
 
-def _screen_dv(start: int, obs: np.ndarray, n: int = 6) -> float:
+def _screen_dv(start: int, obs: np.ndarray, fps: float, span_s: float = 0.24) -> float:
     """Mean on-screen vertical speed (px/frame, + = down) over the first observations after start."""
+    n = _n(span_s, fps)
     idx = [f for f in range(start, min(start + 3 * n, len(obs))) if not np.isnan(obs[f, 1])][:n]
     if len(idx) < 2:
         return 0.0
@@ -409,16 +424,17 @@ def _screen_vx(frames: range, obs: np.ndarray, n: int = 6) -> float | None:
     return float(np.polyfit(idx, obs[idx, 0], 1)[0]) if len(idx) >= 2 else None
 
 
-def _bounce_keeps_vx(a: Segment, b: Segment, obs: np.ndarray) -> bool:
+def _bounce_keeps_vx(a: Segment, b: Segment, obs: np.ndarray, fps: float) -> bool:
     """A bounce keeps the ball's horizontal direction and slows it; on screen, vx keeps its sign.
 
     Hits usually reverse it. Only used to rule a bounce out: a hit can keep vx by chance.
     """
-    before = _screen_vx(range(a.end, a.end - 3 * BOUNCE_VX_N, -1), obs, BOUNCE_VX_N)
-    after = _screen_vx(range(b.start, b.start + 3 * BOUNCE_VX_N), obs, BOUNCE_VX_N)
+    n = _n(BOUNCE_VX_S, fps)
+    before = _screen_vx(range(a.end, a.end - 3 * n, -1), obs, n)
+    after = _screen_vx(range(b.start, b.start + 3 * n), obs, n)
     if before is None or after is None:
         return True
-    tol = BOUNCE_VX_TOL_PX
+    tol = BOUNCE_VX_TOL_PX_S / fps
     return -tol <= after * np.sign(before) <= abs(before) * BOUNCE_VX_GAIN + tol
 
 
@@ -451,21 +467,22 @@ def split_at_hits(
     if players is None:
         return segments
     out = []
+    min_len, min_obs, away = _n(MIN_LEN_S, fps), _n(MIN_OBS_S, fps), AWAY_PX_S / fps
     for seg in segments:
         best: tuple[float, Segment, Segment] | None = None
-        for f in range(seg.start + MIN_LEN - 1, seg.end - MIN_LEN + 1):
+        for f in range(seg.start + min_len - 1, seg.end - min_len + 1):
             if np.isnan(obs[f, 0]) or np.isnan(obs[f + 1, 0]):
                 continue  # both halves start and end on observed frames, like the segmentation's arcs
-            before = _screen_dy_before(f, obs)
-            after = _screen_dv(f + 1, obs)
+            before = _screen_dy_before(f, obs, fps)
+            after = _screen_dv(f + 1, obs, fps)
             boxes = {r.side: r for _, r in players[players.frame == f].iterrows()}
-            turns = {"near": before > 0 and after < -AWAY_PX_PER_FRAME, "far": before < 0 and after > AWAY_PX_PER_FRAME}
+            turns = {"near": before > 0 and after < -away, "far": before < 0 and after > away}
             if not any(turns[s] and s in boxes and _reach_score(obs[f], boxes[s]) is not None for s in turns):
                 continue
             halves = []
             for lo, hi in ((seg.start, f), (f + 1, seg.end)):
                 idx = np.nonzero(~np.isnan(obs[lo : hi + 1, 0]))[0] + lo
-                if len(idx) < MIN_OBS:
+                if len(idx) < min_obs:
                     break
                 cost, params = _segment_cost(idx.astype(float), obs[idx], cam, fps)
                 if params is None:
@@ -477,8 +494,9 @@ def split_at_hits(
     return out
 
 
-def _screen_dy_before(end: int, obs: np.ndarray, n: int = 5) -> float:
+def _screen_dy_before(end: int, obs: np.ndarray, fps: float, span_s: float = 0.2) -> float:
     """Mean on-screen vertical speed (px/frame, + = down) over the last observations up to end."""
+    n = _n(span_s, fps)
     idx = [f for f in range(end, max(end - 3 * n, -1), -1) if not np.isnan(obs[f, 1])][:n]
     if len(idx) < 2:
         return 0.0
@@ -486,7 +504,7 @@ def _screen_dy_before(end: int, obs: np.ndarray, n: int = 5) -> float:
 
 
 def label_breaks(
-    segments: list[Segment], obs: np.ndarray, cam: CameraTrack, players: pd.DataFrame | None,
+    segments: list[Segment], obs: np.ndarray, cam: CameraTrack, fps: float, players: pd.DataFrame | None,
     forced: dict[int, str] | None = None,
 ) -> list[str]:
     """Most likely event at each break between consecutive arcs (Viterbi over the rally grammar).
@@ -494,7 +512,7 @@ def label_breaks(
     forced maps break indices to labels decided elsewhere (split_half_volleys)."""
     if len(segments) < 2:
         return []
-    return _rally_path(_break_emissions(segments, obs, cam, players, forced))
+    return _rally_path(_break_emissions(segments, obs, cam, fps, players, forced))
 
 
 def label_chain(
@@ -509,7 +527,7 @@ def label_chain(
     grammar sees it.
     """
     emit = np.vstack([_start_emissions(segments[0], obs, fps, players),
-                      _break_emissions(segments, obs, cam, players, forced)])
+                      _break_emissions(segments, obs, cam, fps, players, forced)])
     path = _rally_path(emit)
     return (path[0] if path[0] in (HN, HF) else None), path[1:]
 
@@ -522,7 +540,7 @@ TOSS_SIDEWAYS_PX = 40.0  # ... with at most this much sideways travel on screen
 def _start_emissions(seg: Segment, obs: np.ndarray, fps: float, players: pd.DataFrame | None) -> np.ndarray:
     row = np.full(len(STATES), MISS)
     row[len(EVENTS) :] = 0.0
-    point = _image_point(seg.start, obs)
+    point = _image_point(seg.start, obs, fps)
     # A serve's toss also leaves the server's hand heading up the screen. It goes almost straight up
     # (point_07), and on screen it comes back down within the arc without moving sideways (point_26,
     # whose first-pass depth gave it 12 m/s along the ground). Tosses on the clips fall back 43-53 px
@@ -534,9 +552,9 @@ def _start_emissions(seg: Segment, obs: np.ndarray, fps: float, players: pd.Data
     toss = len(uv) > 0 and (uv[-1, 1] - uv[:, 1].min() > TOSS_FALL_PX and abs(uv[-1, 0] - uv[0, 0]) < TOSS_SIDEWAYS_PX)
     if point is None or players is None or np.hypot(*seg.velocity(seg.start, fps)[:2]) < START_MIN_VH:
         return row
-    dv = _screen_dv(seg.start, obs)
+    dv = _screen_dv(seg.start, obs, fps)
     boxes = {r.side: r for _, r in players[players.frame == seg.start].iterrows()}
-    for side, state, away in (("near", HN, dv < -AWAY_PX_PER_FRAME), ("far", HF, dv > AWAY_PX_PER_FRAME)):
+    for side, state, away in (("near", HN, dv < -AWAY_PX_S / fps), ("far", HF, dv > AWAY_PX_S / fps)):
         score = _reach_score(point, boxes[side]) if side in boxes and away else None
         if score is not None and not (toss and side == "near"):
             row[STATES.index(state)] = score
@@ -544,7 +562,7 @@ def _start_emissions(seg: Segment, obs: np.ndarray, fps: float, players: pd.Data
 
 
 def _break_emissions(
-    segments: list[Segment], obs: np.ndarray, cam: CameraTrack, players: pd.DataFrame | None,
+    segments: list[Segment], obs: np.ndarray, cam: CameraTrack, fps: float, players: pd.DataFrame | None,
     forced: dict[int, str] | None,
 ) -> np.ndarray:
     n = len(segments) - 1
@@ -557,19 +575,20 @@ def _break_emissions(
             emit[k, STATES.index(forced[k])] = 0.0
             continue
         frame = b.start if a.bridge else a.end  # a bridge's end is unobserved: look where the ball reappears
-        point = _image_point(frame, obs)
+        point = _image_point(frame, obs, fps)
         if point is None:
             continue
-        dv = _screen_dv(b.start, obs)
+        dv = _screen_dv(b.start, obs, fps)
         boxes = {} if players is None else {r.side: r for _, r in players[players.frame == frame].iterrows()}
         # A shot hit high from the far end (or low from the near end) can keep the ball's on-screen
         # vertical direction for a while, but a hit that sends it back across reverses its sideways
         # motion on screen. A bounce keeps that direction.
-        vx_in = _screen_vx(range(a.end, a.end - 3 * BOUNCE_VX_N, -1), obs, BOUNCE_VX_N)
-        vx_out = _screen_vx(range(b.start, b.start + 3 * BOUNCE_VX_N), obs, BOUNCE_VX_N)
+        n = _n(BOUNCE_VX_S, fps)
+        vx_in = _screen_vx(range(a.end, a.end - 3 * n, -1), obs, n)
+        vx_out = _screen_vx(range(b.start, b.start + 3 * n), obs, n)
         turned = (vx_in is not None and vx_out is not None and vx_in * vx_out < 0
-                  and min(abs(vx_in), abs(vx_out)) > TURN_VX_PX)
-        for side, state, away in (("near", HN, dv < -AWAY_PX_PER_FRAME), ("far", HF, dv > AWAY_PX_PER_FRAME)):
+                  and min(abs(vx_in), abs(vx_out)) > TURN_VX_PX_S / fps)
+        for side, state, away in (("near", HN, dv < -AWAY_PX_S / fps), ("far", HF, dv > AWAY_PX_S / fps)):
             score = _reach_score(point, boxes[side]) if side in boxes and (away or turned) else None
             if score is not None:
                 emit[k, STATES.index(state)] = score
@@ -577,15 +596,15 @@ def _break_emissions(
         # A bounce turns the ball upwards, so its on-screen vertical speed drops sharply. A split in the
         # middle of a flight (the first-pass arc cannot follow drag over a long flight) shows no drop:
         # gravity keeps pulling the ball down the screen.
-        before = _screen_dy_before(a.end if not a.bridge else b.start - 1, obs)
+        before = _screen_dy_before(a.end if not a.bridge else b.start - 1, obs, fps)
         after = dv
         if b.bridge:
             # A bridge spans a gap with an event at each end; the detections past it belong to the next
             # shot. Measure from the bounce point over the bridge's own detections.
             idx = [f for f in range(a.end, b.end + 1) if not np.isnan(obs[f, 1])]
             after = float(np.polyfit(idx, obs[idx, 1], 1)[0]) if len(idx) >= 2 else dv
-        kink = after - before < -BOUNCE_DVY_PX
-        if abs(g[0]) < DOUBLES_HALF_WIDTH + 3 and abs(g[1]) < HALF_LENGTH + 4 and kink and _bounce_keeps_vx(a, b, obs):
+        kink = after - before < -BOUNCE_DVY_PX_S / fps
+        if abs(g[0]) < DOUBLES_HALF_WIDTH + 3 and abs(g[1]) < HALF_LENGTH + 4 and kink and _bounce_keeps_vx(a, b, obs, fps):
             inside = abs(g[0]) < DOUBLES_HALF_WIDTH + BOUNCE_IN_M and abs(g[1]) < HALF_LENGTH + BOUNCE_IN_M
             # Slight preference for hits when both fit. A bounce outside the court ends the rally, so it
             # is unlikely anywhere but the last break.
@@ -723,8 +742,8 @@ BOUNCE_VH = (0.6, 0.9)
 BOUNCE_VZ = (0.6, 0.9)
 BOUNCE_SIDE = 0.15  # sideways speed a bounce may add, as a fraction of the incoming horizontal speed
 BVEL_W = 10.0  # px of residual per m/s outside those ranges
-ORDER_W = 100.0  # px per frame two event times cross
-START_LEAD_FRAMES = 1.0  # how long before its first detection a chain's starting hit may be
+ORDER_W_S = 2500.0  # px per second two event times cross
+START_LEAD_S = 0.04  # how long before its first detection a chain's starting hit may be
 NET_REFIT_NFEV = 100  # the refit for net clearance starts close to its answer
 NET_W = 200.0  # px per metre the ball's centre is below the top of the net plus its radius
 BALL_R = 0.033
@@ -764,10 +783,11 @@ def _bounce_velocity_excess(v_in: np.ndarray, v_out: np.ndarray) -> np.ndarray:
     ])
 
 
-def _hitter_ground(players: pd.DataFrame | None, frame: int, side: str) -> np.ndarray | None:
+def _hitter_ground(players: pd.DataFrame | None, frame: int, side: str, fps: float) -> np.ndarray | None:
     if players is None:
         return None
-    rows = players[(players.side == side) & (players.frame.between(frame - 2, frame + 2))]
+    reach = _n(0.08, fps)
+    rows = players[(players.side == side) & (players.frame.between(frame - reach, frame + reach))]
     xy = np.asarray(rows[["gx", "gy"]], float)
     xy = xy[~np.isnan(xy).any(axis=1)]
     return xy.mean(axis=0) if len(xy) else None
@@ -784,7 +804,7 @@ def refine_chain(
 ) -> tuple[list[Flight], list[Event]]:
     """Jointly fit a chain of arcs with drag, soft continuity at events, and bounce / reach anchors.
 
-    start is a hit at the chain's start (label_chain): its time is then free, up to START_LEAD_FRAMES
+    start is a hit at the chain's start (label_chain): its time is then free, up to START_LEAD_S
     before the first detection, and the hitter's reach anchors the first flight's start."""
     from scipy.optimize import least_squares
     from scipy.sparse import lil_matrix
@@ -810,8 +830,8 @@ def refine_chain(
         ub.append(hi)
     ts_col = NP * m + nb  # the first flight's start time, when it is a hit
     if start:
-        x0.append(segments[0].start - 0.5)
-        lb.append(segments[0].start - START_LEAD_FRAMES)
+        x0.append(segments[0].start - 0.5 * START_LEAD_S * fps)
+        lb.append(segments[0].start - START_LEAD_S * fps)
         ub.append(float(segments[0].start))
     x0 = np.clip(np.array(x0, float), np.array(lb) + 1e-6, np.array(ub) - 1e-6)
 
@@ -834,8 +854,8 @@ def refine_chain(
     for k in range(nb):
         side = "near" if labels[k] == HN else "far" if labels[k] == HF else None
         frame = round((segments[k].end + segments[k + 1].start) / 2)
-        hitters.append((side, _hitter_ground(players, frame, side) if side else None))
-    start_foot = _hitter_ground(players, segments[0].start, "near" if start == HN else "far") if start else None
+        hitters.append((side, _hitter_ground(players, frame, side, fps) if side else None))
+    start_foot = _hitter_ground(players, segments[0].start, "near" if start == HN else "far", fps) if start else None
 
     # Residual layout, so the Jacobian sparsity can be declared (each block touches few parameters).
     blocks: list[tuple[str, int, int]] = []  # (kind, index, size)
@@ -900,7 +920,7 @@ def refine_chain(
                     BOUNCE_W * (max(0.0, HIT_Z[0] - z) + max(0.0, z - HIT_Z[1])),
                 ]))
             elif kind == "order":
-                out.append(np.array([ORDER_W * max(0.0, flights[k + 1].t_start - flights[k + 2].t_start)]))
+                out.append(np.array([ORDER_W_S / fps * max(0.0, flights[k + 1].t_start - flights[k + 2].t_start)]))
             elif kind == "net":
                 c = _net_crossing(states[k]["grid"])
                 gap = 0.0 if c is None else net_height(c[0]) + BALL_R - c[2]
@@ -971,7 +991,7 @@ def refine_chain(
 
 
 LEAD_IN_S = 0.6  # how far before a chain to look for a flight into it too short to be an arc
-LEAD_IN_MIN_OBS = 3
+LEAD_IN_MIN_S = 0.12
 LEAD_IN_SPEEDUP = 2.0  # on-screen speed after a lead-in flight's start, over the speed into it
 
 
@@ -985,7 +1005,7 @@ def _lead_in_flight(
     """A flight into a chain with too few detections for an arc of its own, landing where it starts.
 
     point_17's serve has four detections before its bounce (TrackNet misses the rest), fewer than
-    MIN_OBS, so the chain started at the bounce with no serve and no bounce. Detections up to LEAD_IN_S
+    an arc needs (MIN_OBS_S), so the chain started at the bounce with no serve and no bounce. Detections up to LEAD_IN_S
     before the chain (after the one before it) are fitted as one flight that lands half a frame
     before the chain's first frame. The longest run ending at the chain that fits is kept, which
     leaves out a toss before the serve; stray detections in it (another tracklet's, in frames the
@@ -1009,12 +1029,13 @@ def _lead_in_flight(
         X = _positions(params, (run - t0) / fps)
         return run[np.linalg.norm(cam.project(X, run.astype(float)) - obs[run], axis=1) <= INLIER_PX], params
 
-    for i in range(len(seen) - LEAD_IN_MIN_OBS + 1):
+    min_obs = _n(LEAD_IN_MIN_S, fps)
+    for i in range(len(seen) - min_obs + 1):
         t0 = int(seen[i])
         for side in ("near", "far"):
             # Depth along the camera's rays is free with so few detections (a start high up mid-court
             # projects like one at the server), so the flight starts above the hitter's feet.
-            foot = _hitter_ground(players, t0, side)
+            foot = _hitter_ground(players, t0, side, fps)
             box = players[(players.frame == t0) & (players.side == side)]
             # On screen too: the end of a toss, dropping to the contact point, fits the serve's flight
             # (point_17 4-6) but is above the server's reach on screen.
@@ -1025,10 +1046,10 @@ def _lead_in_flight(
             # through all of them fail outright).
             run = seen[i:]
             idx = max((fit(np.array([t0, j]), run, foot)[0] for j in run[1:]), key=len)
-            if len(idx) < LEAD_IN_MIN_OBS or idx[0] != t0:
+            if len(idx) < min_obs or idx[0] != t0:
                 continue
             idx, params = fit(idx, idx, foot)
-            if len(idx) < LEAD_IN_MIN_OBS or idx[0] != t0 or params is None:
+            if len(idx) < min_obs or idx[0] != t0 or params is None:
                 continue
             # The end of the toss fits too (point_17 5-6, dropping slowly to the contact point at the
             # server). The hit speeds the ball up on screen (there 6 and 11 px/frame, then 66), and
@@ -1042,7 +1063,7 @@ def _lead_in_flight(
     return None
 
 
-HALF_VOLLEY_MAX_FRAMES = 6  # a hit this soon after a bounce shows as one turn on screen
+HALF_VOLLEY_MAX_S = 0.24  # a hit this soon after a bounce shows as one turn on screen
 HALF_VOLLEY_GAIN_PX2 = 50.0  # squared px a detection must cost the arc after the hit to count as before it
 REVERSE_VY = 1.0  # m/s down the court each side of a bounce, below which direction is not trusted
 
@@ -1084,8 +1105,8 @@ def _half_volley_split(
     best: tuple[int, np.ndarray] | None = None
     # Drop detections from the start while each takes more than the gain off the rest's fit: the
     # saving falls sharply at the hit (point_22: 600, 321, then 69, 65, 18).
-    for i in range(1, len(seen) - MIN_OBS + 1):
-        if seen[i] - b.start > HALF_VOLLEY_MAX_FRAMES:
+    for i in range(1, len(seen) - _n(MIN_OBS_S, fps) + 1):
+        if seen[i] - b.start > _n(HALF_VOLLEY_MAX_S, fps):
             break
         idx = seen[i:]
         c, params = _segment_cost(idx.astype(float), obs[idx], cam, fps)
@@ -1098,7 +1119,7 @@ def _half_volley_split(
 
     def in_reach(frame: int) -> bool:
         box = players[(players.frame == frame) & (players.side == side)]
-        point = _image_point(frame, obs)
+        point = _image_point(frame, obs, fps)
         return not box.empty and point is not None and _reach_score(point, box.iloc[0]) is not None
 
     # An arc that ends where the same player can hit it is the ball on its way to that hit: its
@@ -1109,7 +1130,7 @@ def _half_volley_split(
     return _bridge(a, rest, fps), rest
 
 
-MIN_BOUNCE_TO_HIT_FRAMES = 0.5
+MIN_BOUNCE_TO_HIT_S = 0.02
 
 
 def _squeezed_bounces(segments: list[Segment], labels: list[str], flights: list[Flight]) -> dict[int, str]:
@@ -1125,7 +1146,7 @@ def _squeezed_bounces(segments: list[Segment], labels: list[str], flights: list[
         if not segments[j].bridge:
             continue
         a, b = labels[j - 1], labels[j]
-        if flights[j + 1].t_start - flights[j].t_start >= MIN_BOUNCE_TO_HIT_FRAMES:
+        if flights[j + 1].t_start - flights[j].t_start >= MIN_BOUNCE_TO_HIT_S * flights[j].fps:
             continue
         if a in (BF, BN) and b in (HN, HF):
             out[j - 1] = (HF if b == HN else HN) + "~"  # the other player hit last
@@ -1153,7 +1174,7 @@ def move_tails_to_hits(
         if label not in (HN, HF) or out[k + 1].bridge:
             continue
         moved = None if out[k].bridge else _move_tail_forward(out[k], out[k + 1], obs, cam, fps)
-        out[k], out[k + 1] = moved or _move_head_back(out[k], out[k + 1], label, obs)
+        out[k], out[k + 1] = moved or _move_head_back(out[k], out[k + 1], label, obs, fps)
     return out
 
 
@@ -1164,7 +1185,7 @@ def _move_tail_forward(
     b_seen = np.nonzero(~np.isnan(obs[b.start : b.end + 1, 0]))[0] + b.start
     b_cost, _ = _segment_cost(b_seen.astype(float), obs[b_seen], cam, fps)
     # Earliest cut first: the most detections moved that the next shot still explains.
-    for i in range(MIN_OBS - 1, len(seen) - 1):
+    for i in range(_n(MIN_OBS_S, fps) - 1, len(seen) - 1):
         cut = seen[i]
         if not np.isnan(obs[cut + 1, 0]):
             continue  # the hit is in a gap
@@ -1180,26 +1201,26 @@ def _move_tail_forward(
     return None
 
 
-def _move_head_back(a: Segment, b: Segment, label: str, obs: np.ndarray) -> tuple[Segment, Segment]:
+def _move_head_back(a: Segment, b: Segment, label: str, obs: np.ndarray, fps: float) -> tuple[Segment, Segment]:
     """Detections before a gap at the start of the shot after a hit, moving the wrong
     way on screen for that hit (up for the far player's shot, which comes towards the camera), are the
     ball before the hit. They go back to the arc (or bridge) before it."""
     seen = np.nonzero(~np.isnan(obs[b.start : b.end + 1, 0]))[0] + b.start
     gaps = np.nonzero(np.diff(seen) > 1)[0]
-    if len(gaps) == 0 or len(seen) - gaps[0] - 1 < MIN_OBS:
+    if len(gaps) == 0 or len(seen) - gaps[0] - 1 < _n(MIN_OBS_S, fps):
         return a, b
     last, nxt = seen[gaps[0]], seen[gaps[0] + 1]
-    if gaps[0] + 1 > MIN_LEN // 2:
+    if gaps[0] + 1 > _n(MIN_LEN_S, fps) // 2:
         return a, b  # a long run is not a stray few detections before the hit
     dv = (obs[nxt, 1] - obs[last, 1]) / (nxt - last)
-    wrong_way = dv < -AWAY_PX_PER_FRAME if label == HF else dv > AWAY_PX_PER_FRAME
+    wrong_way = dv < -AWAY_PX_S / fps if label == HF else dv > AWAY_PX_S / fps
     if not wrong_way:
         return a, b
     return (Segment(a.start, int(nxt) - 1, a.params, a.t0, a.bridge),
             Segment(int(nxt), b.end, b.params, b.t0))
 
 
-MAX_CONTIGUOUS_GAP = 2  # unexplained frames allowed between arcs that still meet at one event
+MAX_CONTIGUOUS_GAP_S = 0.08  # unexplained gap allowed between arcs that still meet at one event
 MAX_BRIDGE_S = 0.5  # longer gaps up to this get a bridging flight (e.g. a hit hidden behind the player)
 
 
@@ -1217,7 +1238,7 @@ def chains(segments: list[Segment], fps: float) -> list[list[Segment]]:
     out: list[list[Segment]] = []
     for seg in segments:
         gap = seg.start - out[-1][-1].end - 1 if out else None
-        if gap is not None and gap <= MAX_CONTIGUOUS_GAP:
+        if gap is not None and gap <= _n(MAX_CONTIGUOUS_GAP_S, fps):
             out[-1].append(seg)
         elif gap is not None and gap <= MAX_BRIDGE_S * fps:
             out[-1] += [_bridge(out[-1][-1], seg, fps), seg]
@@ -1255,7 +1276,7 @@ def reconstruct(
     if isinstance(cam, Camera):
         cam = CameraTrack.static(cam, offset, len(obs))
     segments = segment_rally(obs, cam, fps, offset)
-    if islands := _island_frames(segments, obs, offset):
+    if islands := _island_frames(segments, obs, offset, fps):
         obs = obs.copy()
         obs[islands] = np.nan
         segments = segment_rally(obs, cam, fps, offset)

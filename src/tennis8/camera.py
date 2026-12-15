@@ -103,7 +103,9 @@ class Lens:
         uv = np.atleast_2d(np.asarray(uv, float))
         c = np.array([self.width / 2, self.height / 2])
         n = (uv - c) / self.f
-        r2 = (n**2).sum(axis=1, keepdims=True)
+        # The polynomial only holds inside the frame and explodes far outside it; past twice the corner
+        # radius keep its last scale, so far-off points stay far off but finite.
+        r2 = np.minimum((n**2).sum(axis=1, keepdims=True), 4 * ((c / self.f) ** 2).sum())
         return c + n * (1 + self.k1 * r2 + self.k2 * r2**2) * self.f
 
     def to_dict(self) -> dict:

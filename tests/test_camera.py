@@ -89,6 +89,8 @@ def test_lens_round_trip():
     back = lens.distort(lens.undistort(uv))
     np.testing.assert_allclose(back[:4], uv[:4], atol=0.01)
     assert np.isnan(back[4]).all()
+    far = lens.distort(np.array([[20000.0, 540.0]]))[0]  # way off-frame: stays off-frame, no blow-up
+    assert 1920 < far[0] < 1e5
 
 
 def test_fits_fixed_wide_angle_camera_to_lines():
@@ -118,3 +120,13 @@ def test_scene_round_trip_keeps_lens(broadcast_camera):
                   CameraTrack.static(broadcast_camera, 0, 10), None, lens)
     back = Scene.from_dict(scene.to_dict())
     assert back.lens == lens
+
+
+def test_ball_on_the_court_alongside_is_not_ours():
+    from tennis8.detect_court import on_our_court
+
+    cam = look_at_camera((0.1, -17.9, 3.75), (0.0, 2.0, 0.0), f=1300.0)
+    ours = np.array([[0.0, 5.0, 1.0], [-4.0, -8.0, 0.0], [6.5, -3.0, 1.0], [5.0, 8.0, 4.5], [0.0, 10.0, 7.0]])
+    alongside = np.array([[14.0, 5.0, 0.0], [15.0, -8.0, 0.5], [-14.0, 0.0, 1.0], [13.0, 12.0, 0.0]])
+    assert on_our_court(cam, cam.project(ours)).all()
+    assert not on_our_court(cam, cam.project(alongside)).any()

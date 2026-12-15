@@ -72,8 +72,9 @@ class Renderer:
     # --- overlays on the camera image ------------------------------------------------------
 
     def _project(self, cam: Camera, points: np.ndarray) -> np.ndarray:
-        """World points -> raw image points."""
+        """World points -> raw image points; NaN for points behind the camera (a bad fit can put the ball there)."""
         p = cam.project(points)
+        p[(np.atleast_2d(points) @ cam.R.T + cam.t)[:, 2] <= 0.1] = np.nan
         return self.lens.distort(p) if self.lens is not None else p
 
     def _court(self, img: np.ndarray, cam: Camera, kps: np.ndarray | None) -> None:
@@ -125,8 +126,9 @@ class Renderer:
             if d.camera is not None and not np.isnan(b.Z):
                 # Shadow: where the ball is above the ground, so its height is visible in the picture.
                 shadow = self._project(d.camera, np.array([[b.X, b.Y, 0.0]]))[0]
-                cv2.line(img, (int(b.u), int(b.v)), _pt(shadow), BALL, 1, cv2.LINE_AA)
-                cv2.circle(img, _pt(shadow), int(4 * self.s), BALL, -1, cv2.LINE_AA)
+                if not np.isnan(shadow).any():
+                    cv2.line(img, (int(b.u), int(b.v)), _pt(shadow), BALL, 1, cv2.LINE_AA)
+                    cv2.circle(img, _pt(shadow), int(4 * self.s), BALL, -1, cv2.LINE_AA)
                 # The shot's speed off the racket: the fitted speed at any one frame is too loose to show.
                 text = f"{b.Z:.1f} m" + (f"  {d.shot_kmh:.0f} km/h" if d.shot_kmh is not None else "")
                 cv2.putText(img, text, (int(b.u + 16 * self.s), int(b.v - 12 * self.s)), FONT, 0.55 * self.s, BALL, 2,
@@ -139,6 +141,8 @@ class Renderer:
             return
         for e in d.events:
             p = self._project(d.camera, e.position[None])[0]
+            if np.isnan(p).any():
+                continue
             if e.kind == "bounce":
                 cv2.ellipse(img, _pt(p), (int(14 * self.s), int(6 * self.s)), 0, 0, 360, BOUNCE, 2, cv2.LINE_AA)
             else:

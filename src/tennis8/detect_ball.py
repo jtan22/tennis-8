@@ -1,6 +1,7 @@
 """Ball candidates per frame from TrackNet (3-frame input)."""
 
 from collections import deque
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import cv2
@@ -14,18 +15,23 @@ from .video import iter_frames
 MODEL_W, MODEL_H = 640, 360
 
 
-@torch.no_grad()
 def detect_ball_candidates(video: Path, weights: Path, max_frames: int | None = None) -> pd.DataFrame:
     """All heatmap blobs per frame (frame, x, y, area, score) in source pixels.
 
     Several blobs per frame are kept on purpose: the trajectory fit decides which
     one is the ball, which beats any per-frame rule.
     """
+    return pd.DataFrame(list(ball_candidates(iter_frames(video, max_frames), weights)),
+                        columns=["frame", "x", "y", "area", "score"])
+
+
+@torch.no_grad()
+def ball_candidates(frames: Iterable[np.ndarray], weights: Path) -> Iterator[tuple[int, float, float, int, float]]:
+    """(frame, x, y, area, score) for each heatmap blob, frame by frame, in the given frames' pixels."""
     device = best_device()
     model = load_tracknet(weights, 9, 256, device)
     window: deque[np.ndarray] = deque(maxlen=3)
-    rows = []
-    for i, frame in enumerate(iter_frames(video, max_frames)):
+    for i, frame in enumerate(frames):
         h, w = frame.shape[:2]
         window.append(cv2.resize(frame, (MODEL_W, MODEL_H)).astype(np.float32) / 255.0)
         if len(window) < 3:
@@ -40,5 +46,4 @@ def detect_ball_candidates(video: Path, weights: Path, max_frames: int | None = 
             area = int(stats[k, cv2.CC_STAT_AREA])
             score = float(level[labels == k].mean())
             cx, cy = centroids[k]
-            rows.append((i, cx * w / MODEL_W, cy * h / MODEL_H, area, score))
-    return pd.DataFrame(rows, columns=["frame", "x", "y", "area", "score"])
+            yield i, cx * w / MODEL_W, cy * h / MODEL_H, area, score

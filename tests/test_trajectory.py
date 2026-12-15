@@ -2,6 +2,7 @@ from itertools import pairwise
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from tennis8.camera import CameraTrack
 from tennis8.trajectory import (
@@ -27,11 +28,11 @@ from tennis8.trajectory import (
 FPS = 25.0
 
 
-def simulate_shot(p0, v0, n_frames, restitution=0.75, lift=0.0):
+def simulate_shot(p0, v0, n_frames, restitution=0.75, lift=0.0, fps=FPS):
     """Ball under the pipeline's flight model (gravity, drag, spin as a lift coefficient), integrated
     finely; returns (positions, first bounce frame as a float)."""
     steps = 40
-    dt = 1 / FPS / steps
+    dt = 1 / fps / steps
     p, v = np.array(p0, float), np.array(v0, float)
     out, bounce = [], None
     for frame in range(n_frames):
@@ -49,18 +50,20 @@ def simulate_shot(p0, v0, n_frames, restitution=0.75, lift=0.0):
     return np.array(out), bounce
 
 
-def test_recovers_heights_and_bounce(broadcast_camera):
+@pytest.mark.parametrize("fps", [FPS, 59.94])  # broadcast, and the user's own 60 fps camera
+def test_recovers_heights_and_bounce(broadcast_camera, fps):
     # Far player hits from 1 m high, ball lands near the near service line and kicks up.
-    X, bounce = simulate_shot((1.0, 11.0, 1.0), (-1.0, -22.0, 3.0), 36)
+    n = round(36 * fps / FPS)
+    X, bounce = simulate_shot((1.0, 11.0, 1.0), (-1.0, -22.0, 3.0), n, fps=fps)
     assert bounce is not None
     uv = broadcast_camera.project(X)
     rng = np.random.default_rng(1)
     obs = uv + rng.normal(0, 1.5, uv.shape)
-    obs[rng.choice(36, 7, replace=False)] = np.nan  # detector misses
+    obs[rng.choice(n, round(n * 7 / 36), replace=False)] = np.nan  # detector misses
 
-    flights, events = reconstruct(obs, broadcast_camera, FPS)
+    flights, events = reconstruct(obs, broadcast_camera, fps)
     assert [e.kind for e in events] == ["bounce"]
-    assert abs(events[0].frame - bounce) < 1.0
+    assert abs(events[0].frame - bounce) < 1.0 * fps / FPS
     true_bounce_xy = X[int(bounce), :2]
     assert np.linalg.norm(events[0].position[:2] - true_bounce_xy) < 0.8
 
@@ -69,11 +72,12 @@ def test_recovers_heights_and_bounce(broadcast_camera):
         assert np.abs(fl.position(frames)[:, 2] - X[frames, 2]).max() < 0.3
 
 
-def test_return_is_a_hit_and_prior_bounce_is_a_bounce(broadcast_camera):
+@pytest.mark.parametrize("fps", [FPS, 59.94])
+def test_return_is_a_hit_and_prior_bounce_is_a_bounce(broadcast_camera, fps):
     # Ball comes in from the far side, near player returns it at ~1 m.
-    X1, _ = simulate_shot((0.0, 11.0, 1.2), (0.0, -24.0, 4.0), 60)
+    X1, _ = simulate_shot((0.0, 11.0, 1.2), (0.0, -24.0, 4.0), round(60 * fps / FPS), fps=fps)
     hit_frame = int(np.argmin(np.abs(X1[:, 1] + 11.0)))  # reaches the near baseline
-    X2, _ = simulate_shot(X1[hit_frame], (0.5, 22.0, 4.5), 20)
+    X2, _ = simulate_shot(X1[hit_frame], (0.5, 22.0, 4.5), round(20 * fps / FPS), fps=fps)
     X = np.vstack([X1[:hit_frame], X2])
     uv = broadcast_camera.project(X)
     # A 1.85 m tall, 0.7 m wide player standing just right of the ball at the hit.
@@ -86,17 +90,17 @@ def test_return_is_a_hit_and_prior_bounce_is_a_bounce(broadcast_camera):
         [(f, "near", 1, x1, y1, x2, y2, foot[0], foot[1]) for f in range(len(X))],
         columns=["frame", "side", "track_id", "x1", "y1", "x2", "y2", "gx", "gy"],
     )
-    flights, events = reconstruct(uv, broadcast_camera, FPS, players)
+    flights, events = reconstruct(uv, broadcast_camera, fps, players)
     assert [(e.kind, e.player) for e in events] == [("bounce", None), ("hit", "near")]
     hit = events[1]
-    assert abs(hit.frame - hit_frame) < 1.5
+    assert abs(hit.frame - hit_frame) < 1.5 * fps / FPS
     assert np.linalg.norm(hit.position - X1[hit_frame]) < 0.5
     # Arcs with an anchor (bounce or hit) at both ends are tight. The first arc starts mid-flight with
     # nothing to pin its start, so only its anchored end is checked.
     for fl in flights[1:]:
         frames = np.arange(fl.first, fl.last + 1)
         assert np.abs(fl.position(frames)[:, 2] - X[frames, 2]).max() < 0.3
-    end = np.arange(flights[0].last - 5, flights[0].last + 1)
+    end = np.arange(flights[0].last - round(5 * fps / FPS), flights[0].last + 1)
     assert np.abs(flights[0].position(end)[:, 2] - X[end, 2]).max() < 0.3
 
 
@@ -107,7 +111,7 @@ def test_outliers_and_static_blobs_are_ignored(broadcast_camera):
     rows += [(f, 1026.0, 235.0, 10, 200.0) for f in range(0, 30, 2)]  # static logo blob
     rows += [(7, 300.0, 900.0, 10, 200.0), (19, 1600.0, 100.0, 10, 200.0)]  # stray detections
     cands = pd.DataFrame(rows, columns=["frame", "x", "y", "area", "score"])
-    obs = choose_observations(cands, 30)
+    obs = choose_observations(cands, 30, FPS)
     np.testing.assert_allclose(obs, uv, atol=1e-6)
 
 
@@ -120,7 +124,7 @@ def test_racket_tracklet_does_not_take_the_ball(broadcast_camera):
     rows = [(f + 8, *uv[f], 10, 200.0) for f in range(20)]
     rows += [(f, uv[0, 0] + 92 - 4 * f, uv[0, 1] - 64 + 3 * f, 10, 200.0) for f in range(14)]
     cands = pd.DataFrame(rows, columns=["frame", "x", "y", "area", "score"])
-    obs = choose_observations(cands, 28)
+    obs = choose_observations(cands, 28, FPS)
     np.testing.assert_allclose(obs[8:], uv, atol=1e-6)
 
 
@@ -293,7 +297,7 @@ def test_ball_lying_on_court_is_ignored_while_panning():
     rows += [(f, *lying[f], 10, 200.0) for f in range(n)]
     rows += [(f, 1700.0, 60.0, 10, 200.0) for f in range(n)]  # score graphic
     cands = pd.DataFrame(rows, columns=["frame", "x", "y", "area", "score"])
-    obs = choose_observations(cands, n, [track])
+    obs = choose_observations(cands, n, FPS, [track])
     assert np.isnan(obs[:first]).all()
     np.testing.assert_allclose(obs[first:], uv[first:], atol=1e-6)
 
@@ -413,10 +417,10 @@ def test_racket_followed_instead_of_the_ball_is_an_island(broadcast_camera):
     obs[racket] = obs[hit + 2] + np.c_[-90 - 1.5 * (racket - racket[0]), -30 - 14 * (racket - racket[0])]
     segments = [Segment(0, hit + 2, np.zeros(9), 0), Segment(hit + 3, hit + 11, np.zeros(9), hit + 3),
                 Segment(hit + 12, len(X) - 1, np.zeros(9), hit + 12)]
-    assert _island_frames(segments, obs, 0) == list(racket)
+    assert _island_frames(segments, obs, 0, FPS) == list(racket)
     # The ball's own arcs, split at the hit, are not islands.
     assert _island_frames([segments[0], Segment(hit + 3, len(X) - 1, np.zeros(9), hit + 3)],
-                          broadcast_camera.project(X), 0) == []
+                          broadcast_camera.project(X), 0, FPS) == []
 
 
 def test_far_lob_that_keeps_rising_on_screen_is_a_hit(broadcast_camera):
@@ -436,7 +440,7 @@ def test_far_lob_that_keeps_rising_on_screen_is_a_hit(broadcast_camera):
     track = CameraTrack.static(broadcast_camera, 0, len(X))
     segments = [Segment(int(bounce) + 1, hit, np.zeros(9), 0), Segment(hit + 1, len(X) - 1, np.zeros(9), 0)]
     assert obs[hit + 6, 1] < obs[hit, 1]  # still rising on screen
-    assert label_breaks(segments, obs, track, players) == [HF]
+    assert label_breaks(segments, obs, track, FPS, players) == [HF]
 
 
 def test_racket_reach_is_bounded_sideways():
@@ -584,3 +588,29 @@ def test_serve_seen_in_too_few_frames_for_an_arc(broadcast_camera):
     assert [(e.kind, e.player) for e in events] == [("hit", "far"), ("bounce", None)]
     assert abs(events[0].frame - hit) < 1.0
     assert abs(events[1].frame - (hit + bounce)) < 1.0
+
+
+def _player_rows(cam, foot, side, n):
+    corners = cam.project(np.array([foot + (-0.35, 0, 0), foot + (0.35, 0, 0), foot + (-0.35, 0, 1.85),
+                                    foot + (0.35, 0, 1.85)]))
+    (x1, y1), (x2, y2) = corners.min(axis=0), corners.max(axis=0)
+    return [(f, side, 1 if side == "near" else 2, x1, y1, x2, y2, foot[0], foot[1]) for f in range(n)]
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_far_return_timed_at_60fps(broadcast_camera, seed):
+    """Settings are spans in seconds: at 60 fps, frame counts tuned at 25 put this hit 7-11 frames early."""
+    fps = 59.94
+    X1, _ = simulate_shot((0.5, -11.5, 1.0), (-0.5, 24.0, 4.0), round(50 * fps / FPS), fps=fps)
+    hit = int(np.argmin(np.abs(X1[:, 1] - 11.0)))
+    X2, _ = simulate_shot(X1[hit], (0.8, -23.0, 4.5), round(40 * fps / FPS), fps=fps)
+    X = np.vstack([X1[:hit], X2])
+    rng = np.random.default_rng(seed)
+    obs = broadcast_camera.project(X) + rng.normal(0, 1.5, (len(X), 2))
+    obs[rng.random(len(X)) < 0.15] = np.nan
+    rows = (_player_rows(broadcast_camera, np.array([0.5, -11.7, 0.0]), "near", len(X))
+            + _player_rows(broadcast_camera, X1[hit] * (1, 1, 0) + (0.5, 0.2, 0), "far", len(X)))
+    players = pd.DataFrame(rows, columns=["frame", "side", "track_id", "x1", "y1", "x2", "y2", "gx", "gy"])
+    _, events = reconstruct(obs, broadcast_camera, fps, players)
+    assert [(e.kind, e.player) for e in events] == [("hit", "near"), ("bounce", None), ("hit", "far"), ("bounce", None)]
+    assert abs(events[2].frame - hit) <= 0.08 * fps
